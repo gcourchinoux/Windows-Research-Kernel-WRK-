@@ -54,8 +54,9 @@ Utilisateur → ntdll → entrée syscall (Ki, assembleur) → service Nt → ge
 13. [Événements : signalement, wait, timeout et reprise](#13-events)
 14. [HAL — Hardware Abstraction Layer](#16-hal)
 15. [Réseau — Winsock, AFD, TCP/IP, NDIS et I/O asynchrones](#17-network)
-16. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
-17. [Générer les SVG et approfondir](#15-outils)
+16. [Stockage — disques, partitions, volumes et I/O](#18-storage)
+17. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
+18. [Générer les SVG et approfondir](#15-outils)
 
 <a id="01-object-manager"></a>
 
@@ -1615,9 +1616,476 @@ rg -n 'KiInterruptDispatch|KeInsertQueueDpc|KiRetireDpcList' ke
 
 ---
 
+<a id="18-storage"></a>
+
+## Stockage — disques, partitions, volumes, systèmes de fichiers et I/O
+
+**Problème technique.** Comment présenter des supports de stockage hétérogènes comme des volumes et fichiers, traduire un offset logique en requête de blocs, gérer la concurrence et les erreurs matérielles, et garantir une complétion correcte malgré les délais d'accès et les écritures différées ?
+
+### Théorie : distinguer disque, partition, volume et système de fichiers
+
+Un disque physique expose des blocs logiques (LBA). Une partition délimite un intervalle de blocs sur un disque ; un volume est une unité logique de stockage qui peut être construite à partir d'une ou plusieurs régions. Le système de fichiers organise fichiers, répertoires, métadonnées et allocation de clusters dans un volume. La lettre C: est un nom de montage dans l'espace de noms NT, non un disque physique. Un volume peut n'avoir aucune lettre ou être accessible par un autre point de montage.
+
+| Couche | Fonction | Exemples historiques NT 5.2 |
+|---|---|---|
+| API utilisateur | Ouverture, lecture, écriture, flush | CreateFile, ReadFile, WriteFile, FlushFileBuffers |
+| Executive NT | Handles, sécurité, requêtes I/O, cache et mémoire | Ob, Io, Cc, Mm |
+| Système de fichiers | Traduction d'offset de fichier, allocation, métadonnées, journalisation selon FS | NTFS, FAT, RAW |
+| Volume / partition | Étendues logiques, montage, traduction de régions | Gestionnaires de volumes et partitions |
+| Classe disque | Requêtes de stockage communes, informations de géométrie | disk.sys, classpnp.sys |
+| Port / miniport | Interface vers contrôleur et périphérique | atapi.sys ou SCSIport/Storport et miniport selon matériel |
+| Contrôleur / disque | DMA, commandes, files, erreurs, cache matériel | ATA/SATA, SCSI, HDD, SSD selon support |
+
+Le WRK correspond à NT 5.2, pas au stockage des Windows modernes. NTFS, FAT, les pilotes disque/volume/port et la HAL matérielle ne sont pas fournis en source par ce kit ; les fichiers RAW et fstub sont des exceptions importantes présentes dans ce dépôt. Les composants externes sont des repères d'architecture. Les couches effectivement traversées dépendent du type de disque et des filtres. NVMe natif, Storage Spaces et ReFS ne font pas partie de cette implémentation historique.
+
+### Structures C et unités à maîtriser
+
+| Structure | Rôle |
+|---|---|
+| DEVICE_OBJECT / DRIVER_OBJECT | Objets de périphérique et table de dispatch des pilotes |
+| FILE_OBJECT | Instance ouverte, offset, événements et contexte de FS |
+| VPB (Volume Parameter Block) | Liaison entre device réel et device du système de fichiers monté |
+| IRP / IO_STACK_LOCATION / IO_STATUS_BLOCK | Requête, paramètres par couche et résultat |
+| MDL | Description de pages physiques associées à des buffers |
+| DISK_GEOMETRY / PARTITION_INFORMATION / DRIVE_LAYOUT_INFORMATION | Géométrie historique, plages de partition et type |
+| PARTITION_INFORMATION_EX | Information étendue, distinction MBR/GPT |
+| VCB (RAW) | Contexte de volume du système de fichiers RAW |
+| SECTION_OBJECT_POINTERS / CONTROL_AREA / MMPTE / MMPFN | Relation fichiers, sections, cache et pages résidentes |
+| KEVENT / KDPC / KAPC | Synchronisation, traitement différé et complétion |
+
+Un secteur logique est l'unité d'adressage du support ; le secteur physique est une granularité matérielle, et un cluster est une unité d'allocation du système de fichiers. Ne pas supposer que ces tailles sont identiques ni toujours égales à 512 octets. LBA est un indice de bloc, tandis que les offsets de fichier ou de périphérique dans les IRP sont exprimés en octets. Les anciens champs CHS sont des informations historiques, pas un modèle universel de la géométrie réelle des disques.
+
+### Sources à lire dans ton dépôt
+
+- [fstub/drivesup.c](WRK-v1.2/base/ntos/fstub/drivesup.c) — lecture/écriture des tables de partition, requêtes de géométrie, lettres de lecteur.
+- [fstub/drivesup.h](WRK-v1.2/base/ntos/fstub/drivesup.h), [fstub/haldisp.h](WRK-v1.2/base/ntos/fstub/haldisp.h) — interfaces et structures historiques.
+- [io/iomgr/ioinit.c](WRK-v1.2/base/ntos/io/iomgr/ioinit.c) — démarrage des pilotes et attribution de lettres.
+- [io/iomgr/internal.c](WRK-v1.2/base/ntos/io/iomgr/internal.c) — IopMountVolume, IopMountInitializeVpb, IopCompleteRequest.
+- [io/iomgr/iosubs.c](WRK-v1.2/base/ntos/io/iomgr/iosubs.c) — IRP synchrones, pagination, dispatch et DMA.
+- [io/iomgr/read.c](WRK-v1.2/base/ntos/io/iomgr/read.c), [io/iomgr/write.c](WRK-v1.2/base/ntos/io/iomgr/write.c) — services natifs.
+- [raw/rawinit.c](WRK-v1.2/base/ntos/raw/rawinit.c), [raw/rawdisp.c](WRK-v1.2/base/ntos/raw/rawdisp.c), [raw/fsctrl.c](WRK-v1.2/base/ntos/raw/fsctrl.c), [raw/readwrit.c](WRK-v1.2/base/ntos/raw/readwrit.c), [raw/rawstruc.h](WRK-v1.2/base/ntos/raw/rawstruc.h) — RAW, montage et transfert d'IRP.
+- [cache/copysup.c](WRK-v1.2/base/ntos/cache/copysup.c), [cache/cachesub.c](WRK-v1.2/base/ntos/cache/cachesub.c), [cache/lazyrite.c](WRK-v1.2/base/ntos/cache/lazyrite.c) — cache et flush.
+- [mm/mmfault.c](WRK-v1.2/base/ntos/mm/mmfault.c), [mm/pagfault.c](WRK-v1.2/base/ntos/mm/pagfault.c), [mm/flushsec.c](WRK-v1.2/base/ntos/mm/flushsec.c), [mm/modwrite.c](WRK-v1.2/base/ntos/mm/modwrite.c) — lecture et écriture de pages.
+- [ke/eventobj.c](WRK-v1.2/base/ntos/ke/eventobj.c), [ke/wait.c](WRK-v1.2/base/ntos/ke/wait.c), [ke/waitsup.c](WRK-v1.2/base/ntos/ke/waitsup.c) — attentes et notifications.
+
+### 1. Découverte des disques, partitions et lettres de lecteur
+
+Le MBR historique contient une table de quatre entrées de partition primaires et une signature 0x55AA (octets 55 AA à la fin de la structure MBR). Une partition étendue peut contenir une chaîne d'EBR. GPT utilise des en-têtes et tables d'entrées, des GUID, des CRC et une copie de secours ; le MBR protecteur limite le risque d'interprétation par les anciens outils. Une signature seule ne garantit pas la validité des plages : bornes, chevauchements, tailles et erreurs de lecture comptent.
+
+Dans drivesup.c, IoReadPartitionTable et HalExamineMBR sont des fonctions effectivement implémentées dans le WRK, malgré le préfixe Hal du second nom. Elles construisent des IRP_MJ_READ et peuvent attendre une complétion. IoWritePartitionTable et IoSetPartitionInformation contiennent des chemins de modification de tables historiques. HalpGetFullGeometry et HalpQueryDriveLayout utilisent des IOCTL disque ; HalpQueryPartitionType consulte notamment IOCTL_DISK_GET_PARTITION_INFO_EX et contient un test PARTITION_STYLE_GPT. Il ne faut pas assimiler cette prise en compte du type GPT à un parseur GPT complet dans IoReadPartitionTable.
+
+IoAssignDriveLetters s'appuie sur le gestionnaire de montage, notamment HalpSetMountLetter, qui construit un IOCTL_MOUNTMGR_CREATE_POINT. Les autres chemins traitent l'attribution automatique ou la recherche d'une lettre. Le gestionnaire de montage externe conserve ses propres données ; le nom de montage est distinct du contenu de la table de partition.
+
+### Arborescence C — découverte et partitions
+
+```text
+IoInitSystem
+├── IopInitializeBootDrivers
+├── IopInitializeSystemDrivers
+└── IoAssignDriveLetters
+    ├── HalpQueryDriveLayout
+    │   ├── IoGetDeviceObjectPointer
+    │   ├── IoBuildDeviceIoControlRequest
+    │   ├── IoCallDriver
+    │   └── KeWaitForSingleObject
+    ├── HalpQueryPartitionType
+    │   └── IoBuildDeviceIoControlRequest
+    ├── HalpSetMountLetter
+    │   ├── IoBuildDeviceIoControlRequest [MOUNTMGR_CREATE_POINT]
+    │   ├── IoCallDriver
+    │   └── KeWaitForSingleObject
+    └── IoCreateSymbolicLink
+
+IoReadPartitionTable
+├── HalExamineMBR [implémenté dans fstub]
+│   ├── KeInitializeEvent
+│   ├── IoBuildSynchronousFsdRequest
+│   │   ├── IoBuildAsynchronousFsdRequest
+│   │   │   ├── IoAllocateIrp
+│   │   │   ├── IoGetNextIrpStackLocation
+│   │   │   ├── IoAllocateMdl [selon chemin]
+│   │   │   └── MmProbeAndLockPages [selon chemin]
+│   │   └── IopQueueThreadIrp
+│   ├── IoCallDriver
+│   └── KeWaitForSingleObject
+├── HalpGetFullGeometry
+│   └── IoBuildDeviceIoControlRequest
+├── IoBuildSynchronousFsdRequest [IRP_MJ_READ]
+├── IoCallDriver
+├── KeWaitForSingleObject [si STATUS_PENDING]
+├── HalpIsValidPartitionEntry
+└── FstubFixupEfiPartition [selon type]
+
+IoWritePartitionTable
+├── HalExamineMBR
+├── IoBuildSynchronousFsdRequest [READ ou WRITE]
+├── IoCallDriver
+├── KeWaitForSingleObject
+└── HalpCalculateChsValues
+
+IoSetPartitionInformation
+├── HalExamineMBR
+├── KeResetEvent
+├── IoBuildSynchronousFsdRequest [READ ou WRITE]
+├── IoCallDriver
+└── KeWaitForSingleObject
+```
+
+### Graphe Graphviz — partitions, IRP et lettres
+
+```dot
+digraph nt_18_storage_partitions {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "IoInitSystem" -> "IopInitializeBootDrivers";
+  "IoInitSystem" -> "IopInitializeSystemDrivers";
+  "IoInitSystem" -> "IoAssignDriveLetters";
+  "IoAssignDriveLetters" -> "HalpQueryDriveLayout";
+  "IoAssignDriveLetters" -> "HalpQueryPartitionType";
+  "IoAssignDriveLetters" -> "HalpSetMountLetter";
+  "IoAssignDriveLetters" -> "IoCreateSymbolicLink";
+  "HalpQueryDriveLayout" -> "IoBuildDeviceIoControlRequest" [label="DRIVE_LAYOUT"];
+  "HalpQueryPartitionType" -> "IoBuildDeviceIoControlRequest" [label="PARTITION_INFO_EX"];
+  "HalpSetMountLetter" -> "IoBuildDeviceIoControlRequest" [label="MOUNTMGR_CREATE_POINT"];
+  "HalpSetMountLetter" -> "IoCallDriver";
+  "HalpSetMountLetter" -> "KeWaitForSingleObject";
+  "IoReadPartitionTable" -> "HalExamineMBR";
+  "IoReadPartitionTable" -> "HalpGetFullGeometry";
+  "IoReadPartitionTable" -> "HalpIsValidPartitionEntry";
+  "IoReadPartitionTable" -> "FstubFixupEfiPartition";
+  "IoReadPartitionTable" -> "IoBuildSynchronousFsdRequest";
+  "IoReadPartitionTable" -> "IoCallDriver";
+  "IoReadPartitionTable" -> "KeWaitForSingleObject";
+  "HalExamineMBR" -> "KeInitializeEvent";
+  "HalExamineMBR" -> "IoBuildSynchronousFsdRequest";
+  "HalExamineMBR" -> "IoCallDriver";
+  "HalExamineMBR" -> "KeWaitForSingleObject";
+  "HalpGetFullGeometry" -> "IoBuildDeviceIoControlRequest";
+  "IoWritePartitionTable" -> "IoBuildSynchronousFsdRequest";
+  "IoWritePartitionTable" -> "IoCallDriver";
+  "IoWritePartitionTable" -> "KeWaitForSingleObject";
+  "IoWritePartitionTable" -> "HalpCalculateChsValues";
+  "IoSetPartitionInformation" -> "IoBuildSynchronousFsdRequest";
+  "IoSetPartitionInformation" -> "IoCallDriver";
+  "IoSetPartitionInformation" -> "KeWaitForSingleObject";
+  "IoBuildSynchronousFsdRequest" -> "IoBuildAsynchronousFsdRequest";
+  "IoBuildSynchronousFsdRequest" -> "IopQueueThreadIrp";
+  "IoBuildAsynchronousFsdRequest" -> "IoAllocateIrp";
+  "IoBuildAsynchronousFsdRequest" -> "IoAllocateMdl";
+  "IoBuildAsynchronousFsdRequest" -> "MmProbeAndLockPages";
+  "IoBuildDeviceIoControlRequest" -> "IoAllocateIrp";
+  "IoCallDriver" -> "IofCallDriver";
+  "IofCallDriver" -> "IopfCallDriver";
+  "IopfCallDriver" -> "Pilote disque ou MountMgr (externe)" [style=dashed, color="#2563EB", label="selon device cible"];
+  "Pilote disque ou MountMgr (externe)" [fillcolor="#FFF7ED", color="#B45309"];
+}
+```
+
+### 2. Montage des volumes : I/O Manager et RAW
+
+Le montage associe un système de fichiers capable de reconnaître le contenu du volume à un périphérique réel. IopMountVolume construit une requête IRP_MJ_FILE_SYSTEM_CONTROL / IRP_MN_MOUNT_VOLUME pour un système de fichiers candidat, puis attend si nécessaire. Sur succès, IopMountInitializeVpb intervient dans l'initialisation du VPB. La liste de systèmes de fichiers enregistrés, les références des devices et la synchronisation du montage sont nécessaires pour éviter deux montages concurrents incohérents.
+
+RAW est un système de fichiers minimal de secours ; il ne sait pas interpréter les répertoires et métadonnées NTFS/FAT. Le code raw/ est réellement disponible. RawInitialize crée des devices et enregistre le système de fichiers. RawFileSystemControl distribue entre montage, vérification et contrôle utilisateur. RawMountVolume crée un device de volume, initialise son VCB et associe le VPB. RawReadWriteDeviceControl peut transférer les requêtes vers le device cible après avoir installé une completion routine. L'accès brut est soumis aux droits et contrôles applicables : le fait qu'un volume ne soit pas reconnu ne permet pas de contourner ces contrôles.
+
+### Arborescence C — montage et RAW
+
+```text
+RawInitialize
+├── IoCreateDevice
+├── IoRegisterShutdownNotification
+└── IoRegisterFileSystem
+
+IopMountVolume
+├── KeWaitForSingleObject
+├── ExAcquireResourceSharedLite
+├── KeInitializeEvent
+├── IoAllocateIrp
+├── IoGetNextIrpStackLocation [IRP_MN_MOUNT_VOLUME]
+├── IoCallDriver
+│   └── Dispatch du FS candidat [indirect, exemple RAW]
+│       └── RawDispatch
+│           └── RawFileSystemControl
+│               ├── RawMountVolume
+│               │   ├── IoCreateDevice
+│               │   ├── RawInitializeVcb
+│               │   ├── IoCreateStreamFileObjectLite
+│               │   └── FsRtlNotifyVolumeEvent
+│               ├── RawVerifyVolume
+│               ├── RawUserFsCtrl
+│               └── RawCompleteRequest
+├── IopMountInitializeVpb
+└── KeSetEvent
+
+RawDispatch
+└── RawReadWriteDeviceControl
+    ├── IoGetNextIrpStackLocation
+    ├── IoSetCompletionRoutine [enregistrement]
+    └── IoCallDriver [Vcb->TargetDeviceObject]
+```
+
+### Graphe Graphviz — montage et pile de volumes
+
+```dot
+digraph nt_18_storage_mount {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "RawInitialize" -> "IoCreateDevice";
+  "RawInitialize" -> "IoRegisterFileSystem";
+  "IopMountVolume" -> "ExAcquireResourceSharedLite";
+  "IopMountVolume" -> "IoAllocateIrp";
+  "IopMountVolume" -> "IoGetNextIrpStackLocation" [label="MOUNT_VOLUME"];
+  "IopMountVolume" -> "IoCallDriver";
+  "IopMountVolume" -> "KeWaitForSingleObject";
+  "IopMountVolume" -> "IopMountInitializeVpb";
+  "IopMountVolume" -> "KeSetEvent";
+  "IoCallDriver" -> "Dispatch FS candidat" [style=dashed, color="#2563EB"];
+  "Dispatch FS candidat" -> "NTFS / FAT (externe)" [style=dotted, color="#64748B"];
+  "NTFS / FAT (externe)" [fillcolor="#FFF7ED", color="#B45309"];
+  "Dispatch FS candidat" -> "RawDispatch" [style=dotted, color="#64748B", label="si RAW choisi"];
+  "RawDispatch" -> "RawFileSystemControl";
+  "RawFileSystemControl" -> "RawMountVolume";
+  "RawFileSystemControl" -> "RawVerifyVolume";
+  "RawFileSystemControl" -> "RawUserFsCtrl";
+  "RawFileSystemControl" -> "RawCompleteRequest";
+  "RawMountVolume" -> "IoCreateDevice";
+  "RawMountVolume" -> "RawInitializeVcb";
+  "RawMountVolume" -> "FsRtlNotifyVolumeEvent";
+  "RawMountVolume" -> "VPB" [style=dotted, label="associe device de volume"];
+  "RawDispatch" -> "RawReadWriteDeviceControl";
+  "RawReadWriteDeviceControl" -> "IoSetCompletionRoutine";
+  "RawReadWriteDeviceControl" -> "IoCallDriver" [label="TargetDeviceObject"];
+  "IoCallDriver" -> "Pile volume / disque (externe)" [style=dashed, color="#2563EB", label="autre cible"];
+  "Pile volume / disque (externe)" -> "Contrôleur / disque" [style=dotted];
+}
+```
+
+### 3. Lecture de fichier : cache, défaut de page et requête disque
+
+Une lecture peut être satisfaite par le cache sans accès matériel. Sur un chemin de lecture cachée, le FS externe peut appeler CcCopyRead ; une page non résidente peut nécessiter un défaut de page. MiDispatchFault possède une branche IoPageRead puis MiWaitForInPageComplete. IoPageRead construit une requête de pagination avec MDL, sélectionne le device associé au fichier et appelle IoCallDriver. Le FS et la pile de stockage traduisent ensuite le fichier ou le volume en commandes de blocs. Les chemins non cachés et certaines opérations de contrôle peuvent utiliser des IRP sans passer par CcCopyRead. Les pages à zéro et les pages en transition n'impliquent pas nécessairement d'I/O.
+
+```text
+NtReadFile
+├── ObReferenceObjectByHandle
+├── IoGetRelatedDeviceObject
+├── IopAllocateIrp
+├── IoAllocateMdl [selon chemin]
+├── MmProbeAndLockPages [selon chemin]
+└── IopSynchronousServiceTail
+    ├── IoCallDriver
+    └── KeWaitForSingleObject
+
+FS externe, chemin caché [concept]
+└── CcCopyRead
+    ├── CcGetVirtualAddress
+    ├── MmCheckCachedPageState
+    └── RtlCopyBytes
+        └── KiPageFault [exception possible, ASM]
+            └── MmAccessFault
+                └── MiDispatchFault
+                    ├── IoPageRead
+                    │   ├── IoGetRelatedDeviceObject
+                    │   ├── IoAllocateIrp
+                    │   ├── IoGetNextIrpStackLocation
+                    │   └── IoCallDriver
+                    └── MiWaitForInPageComplete
+```
+
+### 4. Écriture, cache et persistance
+
+Une écriture cachée peut se terminer alors que les données résident seulement dans des pages sales. Le Cache Manager organise les écritures différées ; le Memory Manager gère également les pages modifiées des sections et du fichier d'échange. Ces mécanismes coopèrent avec les systèmes de fichiers pour la synchronisation. CcFlushCache appelle MmFlushSection dans certains chemins ; MmFlushSection appelle MiFlushSectionInternal, qui peut effectuer IoSynchronousPageWrite. Dans modwrite.c, MiModifiedPageWriter lance ou utilise des workers ; MiModifiedPageWriterWorker attend des événements et rassemble des pages modifiées ; MiMappedPageWriter appelle IoAsynchronousPageWrite avec MiWriteComplete comme callback de complétion sur le chemin observé.
+
+La durabilité dépend également du système de fichiers, du cache matériel, des barrières/flush et du respect de ces commandes par le périphérique. Le journal de métadonnées NTFS protège la cohérence de ses structures, mais ne garantit pas que toutes les données utilisateur non flushées soient préservées en cas de panne. FlushFileBuffers, IRP_MJ_FLUSH_BUFFERS et les commandes de flush du stockage appartiennent à des couches distinctes ; le retour d'une écriture n'est pas automatiquement la preuve d'une persistance physique.
+
+```text
+NtWriteFile
+└── IopSynchronousServiceTail
+    └── IoCallDriver
+
+CcFlushCache
+└── MmFlushSection
+    ├── FsRtlAcquireFileForCcFlushEx
+    └── MiFlushSectionInternal
+        └── IoSynchronousPageWrite
+            ├── IoAllocateIrp
+            └── IoCallDriver
+
+MiModifiedPageWriter
+├── PsCreateSystemThread
+└── MiModifiedPageWriterWorker
+    ├── KeWaitForMultipleObjects
+    ├── MiGatherMappedPages
+    └── MiGatherPagefilePages
+
+MiMappedPageWriter [thread de fond]
+├── KeWaitForSingleObject
+├── FsRtlAcquireFileForModWriteEx
+└── IoAsynchronousPageWrite
+    └── MiWriteComplete [callback différé]
+```
+
+### Graphe Graphviz — cache, pagination et écritures
+
+```dot
+digraph nt_18_storage_cache {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "NtReadFile" -> "IopSynchronousServiceTail";
+  "NtWriteFile" -> "IopSynchronousServiceTail";
+  "IopSynchronousServiceTail" -> "IoCallDriver";
+  "IopSynchronousServiceTail" -> "KeWaitForSingleObject";
+  "IoCallDriver" -> "FS (externe)" [style=dashed, color="#2563EB", label="selon device"];
+  "FS (externe)" [fillcolor="#FFF7ED", color="#B45309"];
+  "FS (externe)" -> "CcCopyRead" [style=dotted, label="lecture cachée"];
+  "FS (externe)" -> "CcCopyWrite" [style=dotted, label="écriture cachée"];
+  "CcCopyRead" -> "CcGetVirtualAddress";
+  "CcCopyRead" -> "RtlCopyBytes";
+  "RtlCopyBytes" -> "KiPageFault" [style=dotted, label="si défaut"];
+  "KiPageFault" -> "MmAccessFault" [color="#7C3AED", label="ASM"];
+  "MmAccessFault" -> "MiDispatchFault";
+  "MiDispatchFault" -> "IoPageRead";
+  "MiDispatchFault" -> "MiWaitForInPageComplete";
+  "IoPageRead" -> "IoAllocateIrp";
+  "IoPageRead" -> "IoCallDriver";
+  "CcCopyWrite" -> "Pages sales" [style=dotted, label="effet"];
+  "Pages sales" -> "CcFlushCache" [style=dotted, label="flush éventuel"];
+  "CcFlushCache" -> "MmFlushSection";
+  "MmFlushSection" -> "MiFlushSectionInternal";
+  "MiFlushSectionInternal" -> "IoSynchronousPageWrite";
+  "IoSynchronousPageWrite" -> "IoCallDriver";
+  "MiModifiedPageWriter" -> "MiModifiedPageWriterWorker";
+  "MiModifiedPageWriterWorker" -> "MiGatherMappedPages";
+  "MiModifiedPageWriterWorker" -> "MiGatherPagefilePages";
+  "MiMappedPageWriter" -> "KeWaitForSingleObject";
+  "MiMappedPageWriter" -> "FsRtlAcquireFileForModWriteEx";
+  "MiMappedPageWriter" -> "IoAsynchronousPageWrite";
+  "IoAsynchronousPageWrite" -> "MiWriteComplete" [style=dashed, color="#B45309", label="callback"];
+  "IoCallDriver" -> "Pile stockage (externe)" [style=dashed, color="#2563EB", label="selon device"];
+  "Pile stockage (externe)" -> "Disque / cache matériel" [style=dotted];
+}
+```
+
+### 5. Événements disque : DMA, IRQ, DPC, IRP et réveil
+
+Un pilote de classe peut exprimer une demande au port de stockage (par exemple à l'aide d'un SRB dans les piles SCSI historiques). Le port et le miniport programment le contrôleur, préparent les mappings DMA et maintiennent les requêtes actives. Les détails dépendent du matériel et ne figurent pas dans les sources du WRK. Un DMA transfère les données sans copie CPU octet par octet ; une MDL décrit les pages, mais n'est pas à elle seule une adresse utilisable par le périphérique.
+
+Le disque peut compléter des commandes hors ordre. Un contrôleur signale éventuellement une IRQ ; le pilote traite l'ISR, peut planifier un DPC et terminer une ou plusieurs requêtes. Les callbacks de complétion remontent la pile. IopfCompleteRequest possède des branches qui signalent un événement ou mettent une APC en file ; IopCompleteRequest peut aussi signaler le FILE_OBJECT, un événement utilisateur ou insérer un paquet dans un IOCP. Le scénario de partitionnement de fstub utilise notamment des KEVENT locaux et attend en cas de STATUS_PENDING. L'IRP ne peut être considéré comme réussi qu'après inspection du statut et de la quantité transférée.
+
+```text
+Requête de stockage [pile externe]
+└── DMA / contrôleur
+    └── IRQ [transition matérielle]
+        └── KiInterruptDispatch [ASM]
+            └── ISR [callback]
+                └── KeInsertQueueDpc [si nécessaire]
+
+KiRetireDpcList [traitement différé]
+└── Routine DPC [callback externe]
+    └── IofCompleteRequest [si IRP terminé]
+        └── pIofCompleteRequest [indirect]
+            └── IopfCompleteRequest
+                ├── CompletionRoutine [callback par couche]
+                ├── KeSetEvent [branche directe]
+                └── KeInsertQueueApc
+                    └── IopCompleteRequest [APC différée, selon chemin]
+                        ├── KeSetEvent
+                        │   ├── KiWaitTestWithoutSideEffects
+                        │   └── KiWaitTestSynchronizationObject
+                        │       └── KiUnwaitThread
+                        │           └── KiReadyThread
+                        └── KeInsertQueue [IOCP si associé]
+
+Thread demandeur
+└── KeWaitForSingleObject
+    ├── KiInsertOrSignalTimer [si attente temporisée]
+    └── KiSwapThread [si attente]
+```
+
+### Graphe Graphviz — matériel et complétion
+
+```dot
+digraph nt_18_storage_completion {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  subgraph cluster_ext {
+    label="Pile et matériel externes"; color="#B45309";
+    node [fillcolor="#FFF7ED", color="#B45309"];
+    "Classe / port / miniport" -> "Contrôleur / DMA" [style=dotted];
+    "Contrôleur / DMA" -> "IRQ" [style=dashed, color="#B45309"];
+  }
+  "IoAllocateAdapterChannel" -> "HalAllocateAdapterChannel";
+  "HalAllocateAdapterChannel" -> "Contrôleur / DMA" [style=dotted, label="ressources, pas transfert terminé"];
+  "IRQ" -> "KiInterruptDispatch" [style=dotted, label="IDT / ASM"];
+  "KiInterruptDispatch" -> "ISR" [style=dashed, color="#2563EB"];
+  "ISR" -> "KeInsertQueueDpc" [style=dotted, label="si nécessaire"];
+  "KeInsertQueueDpc" -> "KiRequestSoftwareInterrupt";
+  "KiRequestSoftwareInterrupt" -> "KiRetireDpcList" [style=dashed, color="#B45309"];
+  "KiRetireDpcList" -> "Routine DPC" [style=dashed, color="#2563EB"];
+  "Routine DPC" -> "IofCompleteRequest" [style=dotted, label="si IRP terminé"];
+  "IofCompleteRequest" -> "pIofCompleteRequest" [style=dashed, color="#2563EB"];
+  "pIofCompleteRequest" -> "IopfCompleteRequest" [style=dashed, color="#2563EB"];
+  "IopfCompleteRequest" -> "CompletionRoutine" [style=dashed, color="#2563EB"];
+  "IopfCompleteRequest" -> "KeSetEvent";
+  "IopfCompleteRequest" -> "KeInsertQueueApc";
+  "KeInsertQueueApc" -> "IopCompleteRequest" [style=dashed, color="#B45309", label="APC différée"];
+  "IopCompleteRequest" -> "KeSetEvent";
+  "IopCompleteRequest" -> "KeInsertQueue" [label="IOCP selon branche"];
+  "KeSetEvent" -> "KiWaitTestWithoutSideEffects";
+  "KeSetEvent" -> "KiWaitTestSynchronizationObject";
+  "KiWaitTestWithoutSideEffects" -> "KiUnwaitThread";
+  "KiWaitTestSynchronizationObject" -> "KiUnwaitThread";
+  "KiUnwaitThread" -> "KiReadyThread";
+  "KiReadyThread" -> "KiInsertDeferredReadyList";
+  "KeWaitForSingleObject" -> "KiSwapThread";
+  "KiSwapThread" -> "Thread Waiting" [style=dotted];
+  "KiInsertDeferredReadyList" -> "Thread Ready puis Running" [style=dashed, color="#B45309", label="scheduler"];
+  "Thread Ready puis Running" -> "Vérifier IoStatus" [style=dotted];
+}
+```
+
+### Scénario complet : lecture d'une partition
+
+1. IoReadPartitionTable initialise un KEVENT et construit un IRP de lecture du secteur approprié.
+2. IoCallDriver transmet l'IRP à la pile du disque. Si le statut immédiat est STATUS_PENDING, KeWaitForSingleObject peut suspendre le thread.
+3. Le contrôleur effectue la lecture. Selon le matériel, une IRQ et un DPC permettent au pilote de traiter la fin de commande ; il complète l'IRP.
+4. La complétion signale l'objet d'attente pertinent et publie le résultat. Le dispatcher rend le thread éligible ; le scheduler lui redonne éventuellement un CPU.
+5. Le code inspecte IoStatus, les octets lus et la validité des structures avant d'interpréter les entrées de partition. Une erreur de lecture n'est pas une table vide.
+
+### Invariants et exercices de lecture
+
+- Respecter les bornes, l'alignement, la taille des secteurs, les offsets et l'ownership des buffers. Ne pas confondre succès d'envoi d'IRP et succès d'I/O.
+- Un IRP est complété une seule fois ; une completion routine peut interrompre temporairement la remontée. Tenir compte des annulations, erreurs partielles, retrait de périphérique et délais.
+- L'ordre de complétion de plusieurs I/O n'est pas nécessairement celui de leur soumission. Une notification n'est pas un flush de persistance.
+- Les accès paginables et les attentes bloquantes doivent respecter l'IRQL ; ne pas bloquer dans l'ISR ou le DPC ordinaire.
+- Dans drivesup.c, suivre HalExamineMBR et IoReadPartitionTable : calcul des offsets, allocation du buffer, signature, attente et traitement d'erreurs. Étudier IoWritePartitionTable uniquement par lecture ou sur une image disque de test jetable, jamais sur le disque système.
+- Dans internal.c, relever l'IRP_MN_MOUNT_VOLUME, les candidats FS, les tests de retour et les transitions du VPB ; comparer avec RawMountVolume et RawReadWriteDeviceControl.
+- Dans pagfault.c, suivre IoPageRead et l'attente de fin de pagination ; comparer avec CcFlushCache / MmFlushSection et le modified page writer. Ne pas confondre la mémoire virtuelle, le fichier d'échange et le stockage des fichiers.
+- Dans iosubs.c, suivre les branches de complétion et l'initialisation des MDL ; dessiner séparément le thread demandeur et le contexte matériel.
+
+```bash
+cd WRK-v1.2/base/ntos
+rg -n 'IoReadPartitionTable|HalExamineMBR|HalpQueryDriveLayout|IoAssignDriveLetters' fstub io
+rg -n 'IopMountVolume|IRP_MN_MOUNT_VOLUME|RawMountVolume|RawReadWriteDeviceControl' io raw
+rg -n 'IoPageRead|MiWaitForInPageComplete|IoSynchronousPageWrite|IoAsynchronousPageWrite' mm io
+rg -n 'CcFlushCache|MmFlushSection|MiModifiedPageWriter|MiWriteComplete' cache mm
+```
+
+### Références externes (compléments)
+
+- [Microsoft Learn — Storage Driver Architecture](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/storage-driver-architecture).
+- [Microsoft Learn — Volume Parameter Block](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_vpb).
+- [Microsoft Learn — I/O request packets](https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/i-o-request-packets).
+
+**Conclusion.** Le stockage est un excellent sujet pour relier Object Manager, I/O Manager, Cache Manager, Memory Manager, HAL et scheduler. Le WRK permet d'étudier les partitions historiques, le montage RAW et les chemins d'I/O jusqu'à la frontière des pilotes de stockage ; il ne contient pas l'implémentation des systèmes de fichiers NTFS/FAT ni celle des pilotes physiques. Les arborescences sélectionnent des appels observés et annotent les transitions externes/asynchrones, sans prétendre fournir une trace exhaustive ni une validation dynamique sur un disque réel.
+
+---
+
 <a id="14-transversal"></a>
 
-## 16. Scénario transversal : IRQ → I/O → événement → scheduler
+## 17. Scénario transversal : IRQ → I/O → événement → scheduler
 
 Cas pédagogique : lecture non satisfaite immédiatement, pilote matériel qui termine la requête après une interruption. Le driver et le matériel sont extérieurs au WRK. On distingue les deux flux suivants.
 
@@ -1725,9 +2193,9 @@ Les valeurs d'IRQL et contraintes exactes doivent être vérifiées pour chaque 
 
 <a id="15-outils"></a>
 
-## 17. Générer les SVG et approfondir
+## 18. Générer les SVG et approfondir
 
-Les 19 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
+Les 23 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
 
 ```bash
 python3 - <<'PY'
@@ -1786,4 +2254,4 @@ Utiliser ripgrep (`rg`), Universal Ctags, cscope ou un indexeur C pour naviguer.
 
 Pour les détails historiques, privilégier aussi *Microsoft Windows Internals*, 4e édition (Russinovich et Solomon), cité dans le README. Les documents actuels peuvent décrire des versions postérieures au WRK.
 
-**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 19 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.
+**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 23 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.

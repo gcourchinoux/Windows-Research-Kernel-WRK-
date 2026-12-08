@@ -63,6 +63,7 @@ nav:
       - Interruptions: chapters/11-interruptions.md
       - Driver Models: chapters/12-driver-models.md
       - Réseau - Winsock, TCP/IP et NDIS: chapters/17-network.md
+      - Stockage - disques, partitions et volumes: chapters/18-storage.md
   - Événements:
       - Event Management: chapters/13-events.md
       - "Scénario : IRQ, I/O et réveil": chapters/14-transversal.md
