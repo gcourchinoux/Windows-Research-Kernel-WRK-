@@ -1,0 +1,67 @@
+site_name: Windows NT Internals — WRK v1.2
+site_description: Guide francophone de l'architecture du noyau Windows NT, du C à l'assembleur.
+site_url: https://gcourchinoux.github.io/Windows-Research-Kernel-WRK-/
+repo_url: https://github.com/gcourchinoux/Windows-Research-Kernel-WRK-
+repo_name: gcourchinoux/Windows-Research-Kernel-WRK-
+docs_dir: generated/docs
+site_dir: build
+strict: true
+theme:
+  name: material
+  language: fr
+  font: false
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: blue
+      toggle:
+        icon: material/weather-night
+        name: Mode sombre
+    - scheme: slate
+      primary: indigo
+      accent: light blue
+      toggle:
+        icon: material/weather-sunny
+        name: Mode clair
+plugins:
+  - search:
+      lang: fr
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+extra_css:
+  - assets/stylesheets/extra.css
+nav:
+  - Accueil: index.md
+  - Fondations:
+      - Object Manager: chapters/01-object-manager.md
+      - Boot Process: chapters/02-boot.md
+      - Memory Manager: chapters/03-memory.md
+      - Scheduler: chapters/04-scheduler.md
+      - Syscall: chapters/05-syscall.md
+      - Security Manager: chapters/06-security.md
+  - Pilotes et entrées-sorties:
+      - Driver Management: chapters/07-driver-management.md
+      - I/O Manager: chapters/08-io.md
+      - Cache Manager: chapters/09-cache.md
+      - Mutex: chapters/10-mutex.md
+      - Interruptions: chapters/11-interruptions.md
+      - Driver Models: chapters/12-driver-models.md
+  - Événements:
+      - Event Management: chapters/13-events.md
+      - "Scénario : IRQ, I/O et réveil": chapters/14-transversal.md
+  - Outils et parcours de lecture: chapters/15-outils.md
