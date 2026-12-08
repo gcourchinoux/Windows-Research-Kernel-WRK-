@@ -15,7 +15,7 @@ EXPECTED = (
     "01-object-manager", "02-boot", "03-memory", "04-scheduler",
     "05-syscall", "06-security", "07-driver-management", "08-io",
     "09-cache", "10-mutex", "11-interruptions", "12-driver-models",
-    "13-events", "14-transversal", "15-outils",
+    "13-events", "16-hal", "14-transversal", "15-outils",
 )
 
 
@@ -86,8 +86,8 @@ def main() -> None:
         body = DOT.sub(render, body)
         (chapters / f"{slug}.md").write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
 
-    if count != 14:
-        raise SystemExit(f"14 graphes attendus, {count} générés.")
+    if count != 16:
+        raise SystemExit(f"16 graphes attendus, {count} générés.")
     print(f"{len(headings)} chapitres et {count} graphes SVG générés.")
 
 

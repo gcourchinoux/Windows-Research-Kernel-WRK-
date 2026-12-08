@@ -52,8 +52,9 @@ Utilisateur → ntdll → entrée syscall (Ki, assembleur) → service Nt → ge
 11. [Interruptions, ISR, DPC et APC](#11-interruptions)
 12. [Driver models : legacy NT, WDM, filtres, KMDF et UMDF](#12-driver-models)
 13. [Événements : signalement, wait, timeout et reprise](#13-events)
-14. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
-15. [Générer les SVG et approfondir](#15-outils)
+14. [HAL — Hardware Abstraction Layer](#16-hal)
+15. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
+16. [Générer les SVG et approfondir](#15-outils)
 
 <a id="01-object-manager"></a>
 
@@ -1043,9 +1044,244 @@ digraph nt_13_events {
 
 ---
 
+<a id="16-hal"></a>
+
+## HAL — Hardware Abstraction Layer : interface entre NT et la plateforme
+
+**Problème technique.** Comment conserver un noyau commun à plusieurs machines alors que leurs contrôleurs d'interruptions, topologies multiprocesseurs, horloges, bus et mécanismes DMA diffèrent ? Comment traiter les événements matériels en conservant les invariants de synchronisation de NT ?
+
+### Théorie : ce que la HAL abstrait (et ce qu'elle n'abstrait pas)
+
+La HAL est une bibliothèque noyau distincte de NTOS dans la génération NT 5.2. Elle expose une interface de services à l'Executive, au Kernel et à certains pilotes. Elle ne constitue pas un micro-noyau séparé : les services s'exécutent en mode noyau, dans le contexte et à l'IRQL requis par leur contrat. Les pilotes de périphériques restent responsables de leur matériel et de leurs protocoles ; la HAL ne remplace ni les drivers, ni l'I/O Manager, ni le scheduler.
+
+Dans le WRK, le [README](README.md) précise que les sources de la HAL ne sont pas incluses. Le code étudiable comprend notamment les appels depuis NTOS, les déclarations, les structures et les tables de dispatch. On peut donc descendre jusqu'à la **frontière ABI de la HAL**, mais pas inventer les fonctions privées Halp* ni les algorithmes internes du binaire hal.dll. Les nœuds matériels des graphes ci-dessous sont conceptuels.
+
+| Domaine | Responsabilité | Interfaces visibles dans le WRK |
+|---|---|---|
+| Boot | Initialiser la plateforme par phases | HalInitSystem, HalReportResourceUsage |
+| Interruptions | Traduire/configurer les vecteurs et activer les sources | HalVectorToIDTEntry, HalEnableSystemInterrupt, HalDisableSystemInterrupt |
+| Multiprocesseur | Démarrer les CPU secondaires et leur envoyer des IPI | HalStartNextProcessor, HalRequestIpi |
+| Temps | Lire l'horloge de la plateforme et exposer des services de timing | HalQueryRealTimeClock, HalSetTimeIncrement |
+| Bus et ressources | Traduire des adresses de bus, accéder à la configuration selon le contrat historique | HalTranslateBusAddress, HalGetBusData |
+| DMA | Exposer des interfaces d'adaptateur et de réservation de ressources | HalAllocateAdapterChannel, HalGetDmaAdapter |
+| Firmware et erreurs matérielles | Interfaces de retour firmware, NMI et machine check selon architecture | HalReturnToFirmware, HalHandleNMI, HalHandleMcheck |
+
+Les entrées déclarées dans hal.h ne sont pas nécessairement appelées sur chaque configuration. Certains noms Hal* sont des macros : dans ce WRK, HalGetDmaAlignmentRequirement() vaut 1L pour x86/amd64, et ne déclenche pas d'appel dans hal.dll.
+
+La séparation est également **partielle** : NTOS contient du code dépendant du processeur (ke/amd64, ke/i386), notamment la gestion des trap frames, de la commutation de contexte et de certaines instructions privilégiées. Toute opération bas niveau ne passe donc pas par la HAL.
+
+### Structures et interfaces à inspecter
+
+- HAL_DISPATCH, HAL_PRIVATE_DISPATCH, HAL_DISPATCH_VERSION (3 dans ce header) : interfaces indirectes, versionnées ; ne pas assimiler toute routine Hal* à une entrée de table.
+- KINTERRUPT, KIRQL, KTRAP_FRAME, IDT : vecteur d'interruption, priorité matérielle logique et contexte d'exécution.
+- KPCR, KPRCB, KAFFINITY, KPROCESSOR_STATE : état et topologie des processeurs.
+- LOADER_PARAMETER_BLOCK, TIME_FIELDS : initialisation et temps.
+- ADAPTER_OBJECT, DMA_ADAPTER, WAIT_CONTEXT_BLOCK, DEVICE_DESCRIPTION : interface historique de DMA, description de périphérique et attente de ressources.
+
+**Sources dans ce dépôt :**
+
+- [inc/hal.h](WRK-v1.2/base/ntos/inc/hal.h) — déclarations, types, HAL_DISPATCH et macros.
+- [init/initos.c](WRK-v1.2/base/ntos/init/initos.c) — initialisation par phases et horloge temps réel.
+- [ke/amd64/allproc.c](WRK-v1.2/base/ntos/ke/amd64/allproc.c) — démarrage des processeurs.
+- [ke/amd64/ipi.c](WRK-v1.2/base/ntos/ke/amd64/ipi.c) — requêtes interprocesseurs.
+- [ke/amd64/intobj.c](WRK-v1.2/base/ntos/ke/amd64/intobj.c) — connexion et déconnexion d'interruptions.
+- [ke/amd64/intsup.asm](WRK-v1.2/base/ntos/ke/amd64/intsup.asm) — dispatch assembleur et appel indirect de l'ISR.
+- [io/iomgr/iosubs.c](WRK-v1.2/base/ntos/io/iomgr/iosubs.c) — allocation de canal DMA et création de device.
+- [ke/dpcobj.c](WRK-v1.2/base/ntos/ke/dpcobj.c), [ke/dpcsup.c](WRK-v1.2/base/ntos/ke/dpcsup.c), [ke/eventobj.c](WRK-v1.2/base/ntos/ke/eventobj.c) — traitement différé et notification côté NTOS.
+
+### Arborescence C : boot, SMP, interruptions et DMA
+
+Les appels ci-dessous sont des branches sélectionnées relevées dans les fonctions appelantes. Les annotations « HAL externe » marquent la limite de visibilité. Les branches ne représentent pas un ordre d'exécution unique.
+
+```text
+KiInitializeKernel
+└── ExpInitializeExecutive
+    └── HalInitSystem                  [HAL externe, phase d'initialisation]
+
+Phase1Initialization
+└── Phase1InitializationDiscard
+    ├── HalInitSystem                  [HAL externe]
+    ├── HalQueryRealTimeClock          [HAL externe]
+    ├── KeStartAllProcessors
+    │   ├── HalIsHyperThreadingEnabled [HAL externe]
+    │   └── HalStartNextProcessor      [HAL externe]
+    ├── HalAllProcessorsStarted        [HAL externe]
+    └── HalReportResourceUsage          [HAL externe]
+
+KeConnectInterrupt                       [amd64]
+├── HalVectorToIDTEntry
+├── KeSetSystemAffinityThread
+├── KiLockDispatcherDatabase
+├── KeGetIdtHandlerAddress
+├── KeRaiseIrql
+├── HalEnableSystemInterrupt             [HAL externe]
+├── KeSetIdtHandlerAddress
+├── KeLowerIrql
+└── KiUnlockDispatcherDatabase
+
+KeDisconnectInterrupt                    [amd64]
+├── HalVectorToIDTEntry
+└── HalDisableSystemInterrupt            [HAL externe]
+
+KiIpiSendRequest
+└── HalRequestIpi                        [HAL externe, CPU cibles]
+
+IoAllocateAdapterChannel
+└── HalAllocateAdapterChannel            [HAL externe, callback possible]
+
+IoCreateDevice
+└── HalGetDmaAlignmentRequirement        [macro constante, pas appel HAL]
+
+HalGetDmaAdapter                         [macro déclarée dans hal.h]
+└── HALDISPATCH->HalGetDmaAdapter         [pointeur de fonction ; HAL externe]
+```
+
+### Graphe Graphviz — appels vers la HAL
+
+Les feuilles orange représentent une interface de la HAL dont le corps n'est pas fourni. Les pointillés indiquent une relation architecturale, et non une chaîne d'appels observée. Le graphe suit principalement amd64.
+
+```dot
+digraph nt_16_hal_interfaces {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  subgraph cluster_ntos {
+    label="NTOS : code WRK visible"; color="#94A3B8";
+    "KiInitializeKernel"; "ExpInitializeExecutive"; "Phase1Initialization";
+    "Phase1InitializationDiscard"; "KeStartAllProcessors";
+    "KeConnectInterrupt"; "KeDisconnectInterrupt"; "KeSetIdtHandlerAddress";
+    "KiIpiSendRequest"; "IoAllocateAdapterChannel"; "IoCreateDevice";
+    "HalGetDmaAlignmentRequirement" [label="HalGetDmaAlignmentRequirement\nmacro = 1L (x86/amd64)"];
+    "HalGetDmaAdapter" [label="HalGetDmaAdapter\nmacro (hal.h)"];
+  }
+  subgraph cluster_hal {
+    label="Frontière HAL : corps externes / ABI"; color="#B45309";
+    node [fillcolor="#FFF7ED", color="#B45309"];
+    "HalInitSystem"; "HalQueryRealTimeClock"; "HalIsHyperThreadingEnabled";
+    "HalStartNextProcessor"; "HalAllProcessorsStarted"; "HalReportResourceUsage";
+    "HalVectorToIDTEntry"; "HalEnableSystemInterrupt"; "HalDisableSystemInterrupt";
+    "HalRequestIpi"; "HalAllocateAdapterChannel"; "HALDISPATCH->HalGetDmaAdapter";
+  }
+  subgraph cluster_hardware {
+    label="Matériel / firmware (conceptuel)"; color="#94A3B8";
+    node [fillcolor="#F1F5F9", color="#64748B"];
+    "Plateforme"; "RTC"; "CPU secondaires"; "Contrôleur IRQ / APIC";
+    "Adaptateur DMA";
+  }
+  "KiInitializeKernel" -> "ExpInitializeExecutive";
+  "ExpInitializeExecutive" -> "HalInitSystem";
+  "Phase1Initialization" -> "Phase1InitializationDiscard";
+  "Phase1InitializationDiscard" -> "HalInitSystem";
+  "Phase1InitializationDiscard" -> "HalQueryRealTimeClock";
+  "Phase1InitializationDiscard" -> "KeStartAllProcessors";
+  "Phase1InitializationDiscard" -> "HalAllProcessorsStarted";
+  "Phase1InitializationDiscard" -> "HalReportResourceUsage";
+  "KeStartAllProcessors" -> "HalIsHyperThreadingEnabled";
+  "KeStartAllProcessors" -> "HalStartNextProcessor";
+  "KeConnectInterrupt" -> "HalVectorToIDTEntry";
+  "KeConnectInterrupt" -> "HalEnableSystemInterrupt";
+  "KeConnectInterrupt" -> "KeSetIdtHandlerAddress";
+  "KeDisconnectInterrupt" -> "HalVectorToIDTEntry";
+  "KeDisconnectInterrupt" -> "HalDisableSystemInterrupt";
+  "KiIpiSendRequest" -> "HalRequestIpi";
+  "IoAllocateAdapterChannel" -> "HalAllocateAdapterChannel";
+  "IoCreateDevice" -> "HalGetDmaAlignmentRequirement" [label="macro"];
+  "HalGetDmaAdapter" -> "HALDISPATCH->HalGetDmaAdapter" [style=dashed, color="#2563EB", label="indirect"];
+  "HalInitSystem" -> "Plateforme" [style=dotted, color="#64748B", label="concept"];
+  "HalQueryRealTimeClock" -> "RTC" [style=dotted, color="#64748B"];
+  "HalStartNextProcessor" -> "CPU secondaires" [style=dotted, color="#64748B"];
+  "HalEnableSystemInterrupt" -> "Contrôleur IRQ / APIC" [style=dotted, color="#64748B"];
+  "HalDisableSystemInterrupt" -> "Contrôleur IRQ / APIC" [style=dotted, color="#64748B"];
+  "HalRequestIpi" -> "Contrôleur IRQ / APIC" [style=dotted, color="#64748B"];
+  "HalAllocateAdapterChannel" -> "Adaptateur DMA" [style=dotted, color="#64748B"];
+  "HALDISPATCH->HalGetDmaAdapter" -> "Adaptateur DMA" [style=dotted, color="#64748B"];
+}
+```
+
+### Comment les événements matériels sont gérés
+
+1. **Configuration (C).** Dans KeConnectInterrupt, le vecteur est converti en index IDT avec HalVectorToIDTEntry. Le code configure les protections et l'entrée IDT ; HalEnableSystemInterrupt intervient sur le chemin d'activation. KeDisconnectInterrupt utilise HalDisableSystemInterrupt sur le chemin approprié.
+2. **Arrivée d'une IRQ (matériel).** Le périphérique et le contrôleur d'interruptions déclenchent un événement CPU. Le vecteur mène à l'entrée IDT configurée. Le routage exact, l'acquittement et le masquage dépendent de la plateforme : le corps HAL correspondant n'est pas disponible ici.
+3. **Dispatch (ASM).** Dans intsup.asm, KiInterruptDispatch invoque indirectement InServiceRoutine. Il existe plusieurs variantes de dispatch ; ne pas généraliser un chemin à toutes les IRQ.
+4. **Travail différé (C).** L'ISR peut programmer un KDPC avec KeInsertQueueDpc. KiRetireDpcList traite ensuite la file et appelle le callback DPC. Un DPC peut terminer un IRP ou signaler un KEVENT selon le pilote.
+5. **Réveil (C).** KeSetEvent peut satisfaire une attente ; KiUnwaitThread puis KiReadyThread rendent un thread éligible. Le scheduler, et non la HAL, décide quand ce thread reprend.
+6. **IPI (autre flux).** KiIpiSendRequest appelle HalRequestIpi lorsque TargetSet est non nul. L'IPI est une interruption destinée à un ou plusieurs autres processeurs, pas un événement dispatcher. Elle sert à notifier une demande de travail interprocesseur ; les opérations effectivement effectuées dépendent de la requête.
+
+### Graphe Graphviz — événements de la HAL au dispatcher
+
+```dot
+digraph nt_16_hal_events {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.32, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "KeConnectInterrupt" -> "HalEnableSystemInterrupt";
+  "KeConnectInterrupt" -> "KeSetIdtHandlerAddress";
+  "HalEnableSystemInterrupt" [fillcolor="#FFF7ED", color="#B45309"];
+  "HalEnableSystemInterrupt" -> "Contrôleur IRQ / APIC" [style=dotted, color="#64748B", label="configuration"];
+  "KeSetIdtHandlerAddress" -> "IDT" [style=dotted, color="#64748B", label="écriture"];
+  "Périphérique" -> "Contrôleur IRQ / APIC" [style=dotted, color="#64748B", label="IRQ"];
+  "Contrôleur IRQ / APIC" -> "IDT" [style=dashed, color="#B45309", label="interruption CPU"];
+  "IDT" -> "KiInterruptDispatch" [style=dotted, color="#64748B", label="entrée ASM / variante"];
+  "KiInterruptDispatch" -> "ISR du pilote" [style=dashed, color="#2563EB", label="InServiceRoutine"];
+  "ISR du pilote" -> "KeInsertQueueDpc" [style=dotted, color="#64748B", label="si nécessaire"];
+  "KeInsertQueueDpc" -> "KiRequestSoftwareInterrupt";
+  "KiRequestSoftwareInterrupt" -> "KiRetireDpcList" [style=dashed, color="#B45309", label="dispatch différé"];
+  "KiRetireDpcList" -> "Routine DPC" [style=dashed, color="#2563EB", label="callback"];
+  "Routine DPC" -> "KeSetEvent" [style=dotted, color="#64748B", label="si notification"];
+  "Routine DPC" -> "IofCompleteRequest" [style=dotted, color="#64748B", label="si IRP terminé"];
+  "KeSetEvent" -> "KiWaitTestWithoutSideEffects";
+  "KeSetEvent" -> "KiWaitTestSynchronizationObject";
+  "KiWaitTestWithoutSideEffects" -> "KiUnwaitThread";
+  "KiWaitTestSynchronizationObject" -> "KiUnwaitThread";
+  "KiUnwaitThread" -> "KiReadyThread";
+  "KiReadyThread" -> "KiInsertDeferredReadyList";
+  "KiInsertDeferredReadyList" -> "KiProcessDeferredReadyList" [style=dashed, color="#B45309", label="traitement ultérieur"];
+  "KiProcessDeferredReadyList" -> "KiDeferredReadyThread";
+  "KiIpiSendRequest" -> "HalRequestIpi";
+  "HalRequestIpi" [fillcolor="#FFF7ED", color="#B45309"];
+  "HalRequestIpi" -> "CPU cible" [style=dashed, color="#B45309", label="IPI, via matériel"];
+}
+```
+
+### DMA : exemple d'une opération matérielle asynchrone
+
+Le DMA permet à un périphérique de transférer des données entre le périphérique et la mémoire sans que le CPU copie chaque octet. Les adresses de bus, physiques et virtuelles ne sont pas interchangeables. Les ressources d'adaptateur et map registers sont gérées selon le contrat de DMA ; elles peuvent être limitées. Dans iosubs.c, IoAllocateAdapterChannel prépare un WAIT_CONTEXT_BLOCK et transmet la demande à HalAllocateAdapterChannel. Une routine d'exécution du driver peut être appelée lorsque les ressources sont disponibles ; cela ne signifie pas que le transfert DMA est déjà terminé. La fin du transfert peut être signalée par une IRQ ; le driver coordonne ensuite DPC, complétion d'IRP et libération des ressources.
+
+Cette interface est historique : ne pas confondre PADAPTER_OBJECT et DMA_ADAPTER, ni attribuer au WRK une implémentation moderne d'IOMMU, de remapping DMA ou de MSI-X qui n'a pas été vérifiée.
+
+### Invariants et pièges
+
+- Ne pas confondre IRQ, vecteur IDT, IRQL, priorité de thread et privilège CPU : ce sont des notions distinctes.
+- L'élévation d'IRQL sur un CPU ne protège pas à elle seule une structure partagée entre CPU ; les protections multiprocesseurs restent nécessaires.
+- Une ISR ou un DPC ordinaire ne doit pas effectuer d'attente bloquante ; les données et le code utilisés doivent être compatibles avec l'IRQL.
+- Une IPI n'est ni un APC, ni un événement KEVENT. Le timer matériel, les timers dispatcher et leurs DPC sont des niveaux différents.
+- Un événement DMA de fin de transfert n'est pas nécessairement identique à la disponibilité du canal ni à la complétion utilisateur.
+- La HAL n'est pas le scheduler, et un nom Hal* n'est pas une preuve d'appel réel dans hal.dll.
+
+### Exercices de lecture
+
+1. Dans hal.h, comparer les déclarations NTHALAPI avec les macros HalGetDmaAdapter et HalGetDmaAlignmentRequirement. Identifier HAL_DISPATCH_VERSION et les pointeurs de fonction.
+2. Dans initos.c, relever les appels HalInitSystem, leurs phases et les vérifications de retour. Dans allproc.c, chercher HalStartNextProcessor et la gestion du contexte CPU.
+3. Dans intobj.c, suivre KeConnectInterrupt et KeDisconnectInterrupt : verrouillage du dispatcher, choix de l'index IDT, activation/désactivation. Dans intsup.asm, localiser l'appel à InServiceRoutine.
+4. Dans ipi.c, suivre KiIpiSendRequest jusqu'à HalRequestIpi et relever le test TargetSet.
+5. Dans iosubs.c, suivre IoAllocateAdapterChannel et les champs WAIT_CONTEXT_BLOCK. Identifier le callback transmis à la HAL et distinguer l'allocation de ressources de la fin de DMA.
+6. Pour approfondir sans inventer des corps absents, examiner les symboles autorisés d'une HAL correspondant à NT 5.2 avec WinDbg et comparer les signatures ; aucun débogage dynamique n'a été réalisé pour ce guide.
+
+```bash
+cd WRK-v1.2/base/ntos
+rg -n 'HalInitSystem|HalQueryRealTimeClock|HalStartNextProcessor|HalRequestIpi' .
+rg -n 'HalVectorToIDTEntry|HalEnableSystemInterrupt|HalDisableSystemInterrupt' ke
+rg -n 'HAL_DISPATCH|HalGetDmaAdapter|HalGetDmaAlignmentRequirement|HalAllocateAdapterChannel' inc io
+rg -n 'InServiceRoutine|KiInterruptDispatch' ke/amd64
+```
+
+**Conclusion.** La HAL constitue une frontière d'abstraction matérielle ; le traitement des événements traverse ensuite le code NTOS et les drivers. Le WRK permet d'analyser précisément les appels jusqu'à cette frontière, mais pas de reconstruire de façon fiable les fonctions internes de la HAL.
+
+---
+
 <a id="14-transversal"></a>
 
-## 14. Scénario transversal : IRQ → I/O → événement → scheduler
+## 15. Scénario transversal : IRQ → I/O → événement → scheduler
 
 Cas pédagogique : lecture non satisfaite immédiatement, pilote matériel qui termine la requête après une interruption. Le driver et le matériel sont extérieurs au WRK. On distingue les deux flux suivants.
 
@@ -1153,9 +1389,9 @@ Les valeurs d'IRQL et contraintes exactes doivent être vérifiées pour chaque 
 
 <a id="15-outils"></a>
 
-## 15. Générer les SVG et approfondir
+## 16. Générer les SVG et approfondir
 
-Les 14 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
+Les 16 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
 
 ```bash
 python3 - <<'PY'
@@ -1214,4 +1450,4 @@ Utiliser ripgrep (`rg`), Universal Ctags, cscope ou un indexeur C pour naviguer.
 
 Pour les détails historiques, privilégier aussi *Microsoft Windows Internals*, 4e édition (Russinovich et Solomon), cité dans le README. Les documents actuels peuvent décrire des versions postérieures au WRK.
 
-**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 14 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.
+**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 16 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.
