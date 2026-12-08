@@ -1,6 +1,19 @@
 # Site de documentation — Windows NT Internals
 
-Ce projet utilise **MkDocs Material** (français, thème clair/sombre, recherche, navigation par composant). Le fichier canonique est [WINDOWS_NT_ARCHITECTURE.md](../WINDOWS_NT_ARCHITECTURE.md), à la racine du dépôt. Le script prepare.py le découpe en chapitres, convertit les liens de sources en liens GitHub et génère les 32 graphes SVG avec Graphviz. Aucun code C du noyau n'est copié dans le site publié.
+Ce projet utilise **MkDocs Material** (français et anglais, thème clair/sombre, recherche, navigation par composant). Le fichier canonique est [WINDOWS_NT_ARCHITECTURE.md](../WINDOWS_NT_ARCHITECTURE.md), à la racine du dépôt. Le script prepare.py le découpe en chapitres, convertit les liens de sources en liens GitHub et génère les 32 graphes SVG avec Graphviz. Aucun code C du noyau n'est copié dans le site publié.
+
+## Version anglaise
+
+La version française reste la référence. La version anglaise utilise Argos Translate (modèle français → anglais exécuté localement sur le runner, sans API de traduction) et une configuration MkDocs distincte. Les liens, blocs de code, arborescences et SVG sont préservés ; leurs annotations peuvent rester en français. La traduction automatique doit être relue pour la terminologie noyau. Le premier build nécessite de télécharger le modèle ; les traductions sont ensuite mises en cache. Les deux langues sont publiées ensemble et le sélecteur Material permet de passer de l'une à l'autre.
+
+Pour générer l'anglais localement après prepare.py :
+
+```bash
+python -m pip install -r requirements-en.txt
+python -m mkdocs build --strict --config-file mkdocs.en.yml
+```
+
+Le résultat anglais est dans build-en/. GitHub Actions le copie dans build/en/. Le pied de page des deux versions référence https://courchinoux.org.
 
 ## Publication GitHub Pages
 

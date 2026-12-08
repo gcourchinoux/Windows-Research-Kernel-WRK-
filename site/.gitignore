@@ -2,3 +2,7 @@
 /build/
 /.venv/
 __pycache__/
+
+/build-en/
+/.translation-cache.json
+/.translation-cache.tmp

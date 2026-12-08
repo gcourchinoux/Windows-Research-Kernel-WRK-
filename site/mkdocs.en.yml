@@ -1,0 +1,84 @@
+site_name: Windows NT Internals — WRK v1.2
+site_description: A guide to Windows NT kernel architecture, from C to assembly.
+site_url: https://gcourchinoux.github.io/Windows-Research-Kernel-WRK-/en/
+repo_url: https://github.com/gcourchinoux/Windows-Research-Kernel-WRK-
+repo_name: gcourchinoux/Windows-Research-Kernel-WRK-
+docs_dir: generated/docs
+site_dir: build-en
+strict: true
+copyright: 'Personal website: <a href="https://courchinoux.org">courchinoux.org</a>'
+extra:
+  alternate:
+    - name: Français
+      link: /Windows-Research-Kernel-WRK-/
+      lang: fr
+    - name: English
+      link: /Windows-Research-Kernel-WRK-/en/
+      lang: en
+theme:
+  name: material
+  language: en
+  font: false
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: blue
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - scheme: slate
+      primary: indigo
+      accent: light blue
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+plugins:
+  - search:
+      lang: en
+hooks:
+  - translate_en.py
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+extra_css:
+  - assets/stylesheets/extra.css
+nav:
+  - Home: index.md
+  - Foundations:
+      - Object Manager: chapters/01-object-manager.md
+      - Boot Process: chapters/02-boot.md
+      - HAL - Hardware Abstraction Layer: chapters/16-hal.md
+      - Memory Manager: chapters/03-memory.md
+      - Scheduler: chapters/04-scheduler.md
+      - SMP - multiprocessing: chapters/19-smp.md
+      - Memory Map - physical and virtual: chapters/20-memory-map.md
+      - Syscall: chapters/05-syscall.md
+      - Security Manager: chapters/06-security.md
+  - Drivers and I/O:
+      - Driver Management: chapters/07-driver-management.md
+      - I/O Manager: chapters/08-io.md
+      - Cache Manager: chapters/09-cache.md
+      - Mutex: chapters/10-mutex.md
+      - Interruptions: chapters/11-interruptions.md
+      - Driver Models: chapters/12-driver-models.md
+      - Networking - Winsock, TCP/IP and NDIS: chapters/17-network.md
+      - Storage - disks, partitions and volumes: chapters/18-storage.md
+  - Events:
+      - Event Management: chapters/13-events.md
+      - "Scenario: IRQ, I/O and wake-up": chapters/14-transversal.md
+  - What if, Gaspard?: chapters/21-mais-si-gaspard.md
+  - Tools and reading guide: chapters/15-outils.md

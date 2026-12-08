@@ -6,6 +6,15 @@ repo_name: gcourchinoux/Windows-Research-Kernel-WRK-
 docs_dir: generated/docs
 site_dir: build
 strict: true
+copyright: 'Site personnel : <a href="https://courchinoux.org">courchinoux.org</a>'
+extra:
+  alternate:
+    - name: Français
+      link: /Windows-Research-Kernel-WRK-/
+      lang: fr
+    - name: English
+      link: /Windows-Research-Kernel-WRK-/en/
+      lang: en
 theme:
   name: material
   language: fr
