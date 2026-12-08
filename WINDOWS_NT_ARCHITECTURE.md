@@ -94,7 +94,7 @@ ObDereferenceObject
 ### Graphe Graphviz — 01-object-manager
 
 ```dot
-digraph 01_object_manager {
+digraph nt_01_object_manager {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -175,7 +175,7 @@ NTLDR (hors WRK)
 ### Graphe Graphviz — 02-boot
 
 ```dot
-digraph 02_boot {
+digraph nt_02_boot {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -263,7 +263,7 @@ KiPageFault
 ### Graphe Graphviz — 03-memory
 
 ```dot
-digraph 03_memory {
+digraph nt_03_memory {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -344,7 +344,7 @@ KiExitDispatcher
 ### Graphe Graphviz — 04-scheduler
 
 ```dot
-digraph 04_scheduler {
+digraph nt_04_scheduler {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -409,7 +409,7 @@ ntdll!NtSetEvent (externe)
 ### Graphe Graphviz — 05-syscall
 
 ```dot
-digraph 05_syscall {
+digraph nt_05_syscall {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -471,7 +471,7 @@ NtLoadDriver
 ### Graphe Graphviz — 06-security
 
 ```dot
-digraph 06_security {
+digraph nt_06_security {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -526,6 +526,7 @@ NtLoadDriver
 │   │   ├── ObCreateObject
 │   │   ├── ObInsertObject
 │   │   ├── DriverObject->DriverInit [indirect : DriverEntry du module]
+│   │   │   └── IoCreateDevice [concept / à vérifier : si le pilote en a besoin] (voir ailleurs)
 │   │   └── MmFreeDriverInitialization
 │   └── KeSetEvent
 ├── ExInitializeWorkItem
@@ -538,14 +539,12 @@ IoCreateDevice
 ├── KeInitializeEvent (voir ailleurs)
 ├── KeInitializeDeviceQueue
 └── ObInsertObject (voir ailleurs)
-DriverObject-
-└── DriverInit>IoCreateDevice [concept / à vérifier : si le pilote en a besoin]
 ```
 
 ### Graphe Graphviz — 07-driver-management
 
 ```dot
-digraph 07_driver_management {
+digraph nt_07_driver_management {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -566,7 +565,7 @@ digraph 07_driver_management {
   "IopLoadDriver" -> "ObInsertObject";
   "IopLoadDriver" -> "DriverObject->DriverInit" [style=dashed, color="#2563EB", label="indirect : DriverEntry du module"];
   "IopLoadDriver" -> "MmFreeDriverInitialization";
-  "DriverObject-" -> "DriverInit>IoCreateDevice" [style=dotted, color="#64748B", label="concept / à vérifier : si le pilote en a besoin"];
+  "DriverObject->DriverInit" -> "IoCreateDevice" [style=dotted, color="#64748B", label="concept / à vérifier : si le pilote en a besoin"];
   "IoCreateDevice" -> "IopCreateDefaultDeviceSecurityDescriptor";
   "IoCreateDevice" -> "ObCreateObject";
   "IoCreateDevice" -> "KeInitializeEvent";
@@ -629,7 +628,7 @@ NtReadFile
 ### Graphe Graphviz — 08-io
 
 ```dot
-digraph 08_io {
+digraph nt_08_io {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -711,7 +710,7 @@ CcLazyWriteScan
 ### Graphe Graphviz — 09-cache
 
 ```dot
-digraph 09_cache {
+digraph nt_09_cache {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -781,7 +780,7 @@ KeWaitForSingleObject
 ### Graphe Graphviz — 10-mutex
 
 ```dot
-digraph 10_mutex {
+digraph nt_10_mutex {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -850,7 +849,7 @@ IRQ matériel
 ### Graphe Graphviz — 11-interruptions
 
 ```dot
-digraph 11_interruptions {
+digraph nt_11_interruptions {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -921,7 +920,7 @@ KMDF / UMDF (externes)
 ### Graphe Graphviz — 12-driver-models
 
 ```dot
-digraph 12_driver_models {
+digraph nt_12_driver_models {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -1000,7 +999,7 @@ KiExitDispatcher
 ### Graphe Graphviz — 13-events
 
 ```dot
-digraph 13_events {
+digraph nt_13_events {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
@@ -1094,7 +1093,7 @@ IRQ matériel
 ```
 
 ```dot
-digraph 14_transversal {
+digraph nt_14_transversal {
   graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
   node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
   edge [fontname="Helvetica", fontsize=9, color="#334155"];
