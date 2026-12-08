@@ -1,0 +1,1218 @@
+# Architecture de Windows NT — guide de lecture du WRK v1.2
+
+> Guide en français pour étudier le code C et l'assembleur du noyau NT, à partir de ce dépôt. Objectif : comprendre les problèmes de conception, les structures, les appels et les événements, puis naviguer de manière autonome dans les sources.
+
+## Périmètre et méthode
+
+Le [README](README.md) indique que le WRK v1.2 cible la génération NT 5.2 (Windows Server 2003 SP1 x86 et Windows XP Professional x64). Ce n'est pas le noyau Windows 10/11. Le chargeur, la HAL, les systèmes de fichiers et les drivers matériels ne sont pas fournis en source ; PnP, Power et certaines fonctions de vérification sont incomplets ou exclus. Respecter la licence du dépôt : il s'agit d'une documentation d'étude, sans reproduction de corps de fonctions.
+
+Les chemins ci-dessous sont relatifs à la racine du dépôt. Les graphes sont des **sous-graphes d'appels sélectionnés**, et non un inventaire exhaustif du noyau. Les appels directs représentatifs ont été relevés par lecture et recherche de symboles dans les fichiers de la branche master ; il peut s'agir de macros ou d'inlines. Les branches conditionnelles et alternatives sont agrégées. Aucun graphe ne prouve l'ordre temporel de toutes les opérations. Les frontières externes, appels indirects et relations d'ordonnancement sont signalés ; les dépendances non établies ne sont pas présentées comme des appels C directs. Les corps de toutes les feuilles n'ont pas été analysés. Ni compilation ni trace d'exécution n'ont été effectuées.
+
+### Lire la nomenclature
+
+| Préfixe | Rôle habituel |
+|---|---|
+| Nt / Zw | Services natifs, variantes de mode d'appel |
+| Ob / Obp | Object Manager, helpers privés |
+| Ex / Exp | Executive, synchronisation, allocation, workers |
+| Ke / Ki | Kernel, primitives et implémentation interne |
+| Ps / Psp | Processus et threads |
+| Mm / Mi | Mémoire virtuelle, helpers internes |
+| Io / Iop / Iof / Iopf | I/O Manager, chemins internes et wrappers |
+| Cc | Cache Manager |
+| Se / Sep | Sécurité |
+| Hal | Abstraction matérielle |
+| Rtl | Bibliothèque runtime |
+
+### Carte mentale
+
+Utilisateur → ntdll → entrée syscall (Ki, assembleur) → service Nt → gestionnaires Executive (Ob, Io, Mm, Se, Ps, Cc) → primitives Ke/Ki → HAL / CPU / drivers. Les appels peuvent traverser ces couches dans les deux sens ; par exemple Mm demande une I/O pour résoudre un défaut de page.
+
+### Légende des graphes DOT
+
+- Trait plein foncé : appel direct ou invocation de macro observée.
+- Trait plein violet « ASM » : entrée ou appel impliquant de l'assembleur.
+- Tirets bleus « indirect » : pointeur de fonction / table / callback ; certaines frontières de dispatch sont documentaires.
+- Tirets orange « asynchrone » : file, interruption, callback ou reprise ultérieure ; ce n'est pas un appel direct.
+- Pointillés gris « concept / à vérifier » : dépendance architecturale, transition, frontière externe ou chemin non vérifié dans ce dépôt.
+- Une arborescence est une projection du graphe, pas une pile réelle ; « voir ailleurs » évite de répéter des sous-arbres ou des cycles. Les feuilles ne sont pas nécessairement les fonctions les plus basses possibles.
+
+## Sommaire
+
+1. [Object Manager (Ob) : identité, handles et durée de vie](#01-object-manager)
+2. [Boot process : initialiser le noyau sans dépendances circulaires](#02-boot)
+3. [Memory Manager (Mm) : mémoire virtuelle, pages et défauts](#03-memory)
+4. [Scheduler (Ke) : du thread bloqué au processeur](#04-scheduler)
+5. [Syscall : franchissement contrôlé de la frontière utilisateur/noyau](#05-syscall)
+6. [Security Reference Monitor (Se) : décisions d'accès](#06-security)
+7. [Driver management (Io/Mm) : chargement et objets de pilotes](#07-driver-management)
+8. [I/O Manager : IRP, dispatch et complétion](#08-io)
+9. [Cache Manager (Cc) : cache de fichiers et write-back](#09-cache)
+10. [Mutex, mutant et synchronisation : exclure les accès concurrents](#10-mutex)
+11. [Interruptions, ISR, DPC et APC](#11-interruptions)
+12. [Driver models : legacy NT, WDM, filtres, KMDF et UMDF](#12-driver-models)
+13. [Événements : signalement, wait, timeout et reprise](#13-events)
+14. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
+15. [Générer les SVG et approfondir](#15-outils)
+
+<a id="01-object-manager"></a>
+
+## Object Manager (Ob) : identité, handles et durée de vie
+
+**Problème technique.** Comment partager une ressource entre processus sans exposer un pointeur noyau, tout en maîtrisant sa durée de vie et les droits de chacun ?
+
+**Théorie.** Un objet Executive possède un en-tête (OBJECT_HEADER), un corps typé et éventuellement un nom. OBJECT_TYPE définit le comportement du type. Un HANDLE est une entrée de table, pas une adresse : elle porte notamment l'accès accordé. PointerCount protège les références noyau ; HandleCount compte les handles ouverts. La fermeture d'un handle et la destruction de l'objet sont donc distinctes. Les objets nommés sont résolus dans l'espace de noms NT, les objets dispatcher (KEVENT, KMUTANT...) possèdent en plus un état d'attente.
+
+**Structures à inspecter :** `OBJECT_HEADER, OBJECT_TYPE, HANDLE_TABLE, HANDLE_TABLE_ENTRY, OBJECT_ATTRIBUTES, ACCESS_STATE`.
+
+**Sources :** [ob/obcreate.c](WRK-v1.2/base/ntos/ob/obcreate.c) · [ob/obinsert.c](WRK-v1.2/base/ntos/ob/obinsert.c) · [ob/obref.c](WRK-v1.2/base/ntos/ob/obref.c) · [ob/obhandle.c](WRK-v1.2/base/ntos/ob/obhandle.c) · [ob/obclose.c](WRK-v1.2/base/ntos/ob/obclose.c) · [ex/handle.c](WRK-v1.2/base/ntos/ex/handle.c) · [ob/obwait.c](WRK-v1.2/base/ntos/ob/obwait.c) · [ex/event.c](WRK-v1.2/base/ntos/ex/event.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+NtCreateEvent
+├── ObCreateObject
+│   ├── ObpCaptureObjectCreateInformation
+│   ├── ObpAllocateObject
+│   └── ObpReleaseObjectCreateInformation
+├── KeInitializeEvent
+└── ObInsertObject
+    ├── SeCreateAccessState
+    ├── ObpLookupObjectName
+    ├── ObAssignSecurity
+    ├── ObpCreateHandle
+    └── ObpCreateUnnamedHandle
+ObReferenceObjectByHandle
+├── ExMapHandleToPointerEx
+├── SeComputeDeniedAccesses
+├── ObpIncrPointerCount
+└── ExUnlockHandleTableEntry
+ObDereferenceObject
+└── Réduction des références [concept / à vérifier : durée de vie]
+```
+
+### Graphe Graphviz — 01-object-manager
+
+```dot
+digraph 01_object_manager {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "NtCreateEvent" [fillcolor="#DBEAFE", penwidth=2];
+  "ObReferenceObjectByHandle" [fillcolor="#DBEAFE", penwidth=2];
+  "ObDereferenceObject" [fillcolor="#DBEAFE", penwidth=2];
+  "NtCreateEvent" -> "ObCreateObject";
+  "NtCreateEvent" -> "KeInitializeEvent";
+  "NtCreateEvent" -> "ObInsertObject";
+  "ObCreateObject" -> "ObpCaptureObjectCreateInformation";
+  "ObCreateObject" -> "ObpAllocateObject";
+  "ObCreateObject" -> "ObpReleaseObjectCreateInformation";
+  "ObInsertObject" -> "SeCreateAccessState";
+  "ObInsertObject" -> "ObpLookupObjectName";
+  "ObInsertObject" -> "ObAssignSecurity";
+  "ObInsertObject" -> "ObpCreateHandle";
+  "ObInsertObject" -> "ObpCreateUnnamedHandle";
+  "ObReferenceObjectByHandle" -> "ExMapHandleToPointerEx";
+  "ObReferenceObjectByHandle" -> "SeComputeDeniedAccesses";
+  "ObReferenceObjectByHandle" -> "ObpIncrPointerCount";
+  "ObReferenceObjectByHandle" -> "ExUnlockHandleTableEntry";
+  "ObDereferenceObject" -> "Réduction des références" [style=dotted, color="#64748B", label="concept / à vérifier : durée de vie"];
+}
+```
+
+**Gestion des événements.** Lors de NtSetEvent ou NtWaitForSingleObject, Ob traduit le handle en objet référencé. Le signal est manipulé par Ke, et non par Ob. Le droit EVENT_MODIFY_STATE ou SYNCHRONIZE est distinct de la possession du handle.
+
+**Invariants et pièges.** Une référence obtenue doit être relâchée ; l'accès doit être vérifié avec le mode d'origine ; ne pas assimiler fermeture, suppression de nom et libération mémoire.
+
+**Exercice de lecture.** Suivre NtCreateEvent puis NtSetEvent et repérer le point où le handle devient PKEVENT ; comparer les chemins nommés et anonymes d'ObInsertObject.
+
+---
+
+<a id="02-boot"></a>
+
+## Boot process : initialiser le noyau sans dépendances circulaires
+
+**Problème technique.** Comment construire les allocateurs, les tables CPU et les gestionnaires alors que le système n'est pas encore opérationnel ?
+
+**Théorie.** Le firmware et le chargeur historique NTLDR sont extérieurs au WRK. Le chargeur fournit notamment LOADER_PARAMETER_BLOCK. Le noyau initialise d'abord les structures indispensables (PCR/PRCB, tables, mémoire, Executive), puis effectue une phase 1 plus riche dans un thread système : autres processeurs, cache, I/O, sécurité et démarrage du premier processus utilisateur. Les branches x86 et amd64 diffèrent ; le graphe suit amd64. L'ordre des branches dans le dessin n'est pas une chronologie exacte.
+
+**Structures à inspecter :** `LOADER_PARAMETER_BLOCK, KPCR, KPRCB, KPROCESS, KTHREAD`.
+
+**Sources :** [ke/amd64/start.asm](WRK-v1.2/base/ntos/ke/amd64/start.asm) · [ke/amd64/initkr.c](WRK-v1.2/base/ntos/ke/amd64/initkr.c) · [init/initos.c](WRK-v1.2/base/ntos/init/initos.c) · [ex/exinit.c](WRK-v1.2/base/ntos/ex/exinit.c) · [io/iomgr/ioinit.c](WRK-v1.2/base/ntos/io/iomgr/ioinit.c) · [ke/kiinit.c](WRK-v1.2/base/ntos/ke/kiinit.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+KiSystemStartup
+├── KiInitializeBootStructures [ASM]
+├── KiInitializeKernel [ASM]
+│   ├── KiInitSystem
+│   ├── KeInitializeProcess
+│   ├── KeInitializeThread
+│   └── ExpInitializeExecutive
+│       ├── HalInitSystem
+│       ├── ExInitSystem
+│       ├── MmInitSystem
+│       ├── ObInitSystem
+│       ├── SeInitSystem
+│       └── PsInitSystem
+│           └── Phase1Initialization [concept / à vérifier : thread système / phase suivante]
+│               ├── Phase1InitializationDiscard
+│               │   ├── KeStartAllProcessors
+│               │   ├── ObInitSystem (voir ailleurs)
+│               │   ├── MmInitSystem (voir ailleurs)
+│               │   ├── CcInitializeCacheManager
+│               │   ├── IoInitSystem
+│               │   ├── SeRmInitPhase1
+│               │   ├── RtlCreateUserProcess
+│               │   └── ZwResumeThread
+│               └── MmZeroPageThread
+└── KiIdleLoop [ASM]
+NTLDR (hors WRK)
+└── KiSystemStartup [concept / à vérifier : transfert de contrôle] (voir ailleurs)
+```
+
+### Graphe Graphviz — 02-boot
+
+```dot
+digraph 02_boot {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "KiSystemStartup" [fillcolor="#DBEAFE", penwidth=2];
+  "NTLDR (hors WRK)" -> "KiSystemStartup" [style=dotted, color="#64748B", label="concept / à vérifier : transfert de contrôle"];
+  "KiSystemStartup" -> "KiInitializeBootStructures" [color="#7C3AED", label="ASM"];
+  "KiSystemStartup" -> "KiInitializeKernel" [color="#7C3AED", label="ASM"];
+  "KiSystemStartup" -> "KiIdleLoop" [color="#7C3AED", label="ASM"];
+  "KiInitializeKernel" -> "KiInitSystem";
+  "KiInitializeKernel" -> "KeInitializeProcess";
+  "KiInitializeKernel" -> "KeInitializeThread";
+  "KiInitializeKernel" -> "ExpInitializeExecutive";
+  "ExpInitializeExecutive" -> "HalInitSystem";
+  "ExpInitializeExecutive" -> "ExInitSystem";
+  "ExpInitializeExecutive" -> "MmInitSystem";
+  "ExpInitializeExecutive" -> "ObInitSystem";
+  "ExpInitializeExecutive" -> "SeInitSystem";
+  "ExpInitializeExecutive" -> "PsInitSystem";
+  "PsInitSystem" -> "Phase1Initialization" [style=dotted, color="#64748B", label="concept / à vérifier : thread système / phase suivante"];
+  "Phase1Initialization" -> "Phase1InitializationDiscard";
+  "Phase1Initialization" -> "MmZeroPageThread";
+  "Phase1InitializationDiscard" -> "KeStartAllProcessors";
+  "Phase1InitializationDiscard" -> "ObInitSystem";
+  "Phase1InitializationDiscard" -> "MmInitSystem";
+  "Phase1InitializationDiscard" -> "CcInitializeCacheManager";
+  "Phase1InitializationDiscard" -> "IoInitSystem";
+  "Phase1InitializationDiscard" -> "SeRmInitPhase1";
+  "Phase1InitializationDiscard" -> "RtlCreateUserProcess";
+  "Phase1InitializationDiscard" -> "ZwResumeThread";
+}
+```
+
+**Gestion des événements.** Les phases changent les capacités disponibles. Les threads et événements ne sont utilisables qu'après initialisation des sous-systèmes requis. Phase1Initialization poursuit ensuite vers MmZeroPageThread.
+
+**Invariants et pièges.** Distinguer code INIT libérable après démarrage et code résident ; ne pas supposer que toutes les API sont déjà disponibles en phase 0.
+
+**Exercice de lecture.** Dans initos.c, relever l'ordre effectif des appels, les arguments Phase et les tests de retour ; identifier le démarrage du processus utilisateur.
+
+---
+
+<a id="03-memory"></a>
+
+## Memory Manager (Mm) : mémoire virtuelle, pages et défauts
+
+**Problème technique.** Comment fournir un espace virtuel isolé et plus flexible que la RAM, sans allouer immédiatement une page physique à chaque adresse ?
+
+**Théorie.** Réserver un intervalle virtuel, le committer et matérialiser une page sont des opérations distinctes. Les VAD décrivent les plages virtuelles ; les PTE/PDE décrivent la traduction matérielle et des états logiciels. La base PFN suit les pages physiques ; le working set représente les pages résidentes d'un processus. Un page fault peut être normal (demand zero, transition, copy-on-write, page à lire) ou une violation. Le processeur produit l'exception ; Mm résout ou retourne une erreur. La pagination du code/données dépend de l'IRQL et du contexte.
+
+**Structures à inspecter :** `MMVAD, MMPTE, MMPFN, MMWSL, CONTROL_AREA, SECTION`.
+
+**Sources :** [mm/allocvm.c](WRK-v1.2/base/ntos/mm/allocvm.c) · [mm/mmfault.c](WRK-v1.2/base/ntos/mm/mmfault.c) · [mm/pagfault.c](WRK-v1.2/base/ntos/mm/pagfault.c) · [ke/amd64/trap.asm](WRK-v1.2/base/ntos/ke/amd64/trap.asm) · [inc/mm.h](WRK-v1.2/base/ntos/inc/mm.h).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+NtAllocateVirtualMemory
+├── MiMakeProtectionMask
+├── MiFindEmptyAddressRange
+├── MiCheckForConflictingVadExistence
+├── MiInsertVadCharges
+├── MiInsertVad
+├── MiChargeCommitment
+└── MiGetPteAddress
+KiPageFault
+└── MmAccessFault [ASM]
+    ├── MiCheckVirtualAddress
+    ├── MiCopyOnWrite
+    ├── MiDispatchFault
+    │   ├── MiResolveDemandZeroFault
+    │   │   ├── MiEnsureAvailablePageOrWait
+    │   │   ├── MiRemoveZeroPageIfAny
+    │   │   ├── MiRemoveAnyPage
+    │   │   ├── MiInitializePfn
+    │   │   ├── MiAddValidPageToWorkingSet
+    │   │   └── KeZeroSinglePage
+    │   ├── MiResolveTransitionFault
+    │   ├── MiResolveProtoPteFault
+    │   ├── MiResolvePageFileFault
+    │   ├── IoPageRead
+    │   ├── MiWaitForInPageComplete
+    │   └── KeSetEvent
+    └── MiResolveDemandZeroFault (voir ailleurs)
+```
+
+### Graphe Graphviz — 03-memory
+
+```dot
+digraph 03_memory {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "NtAllocateVirtualMemory" [fillcolor="#DBEAFE", penwidth=2];
+  "KiPageFault" [fillcolor="#DBEAFE", penwidth=2];
+  "NtAllocateVirtualMemory" -> "MiMakeProtectionMask";
+  "NtAllocateVirtualMemory" -> "MiFindEmptyAddressRange";
+  "NtAllocateVirtualMemory" -> "MiCheckForConflictingVadExistence";
+  "NtAllocateVirtualMemory" -> "MiInsertVadCharges";
+  "NtAllocateVirtualMemory" -> "MiInsertVad";
+  "NtAllocateVirtualMemory" -> "MiChargeCommitment";
+  "NtAllocateVirtualMemory" -> "MiGetPteAddress";
+  "KiPageFault" -> "MmAccessFault" [color="#7C3AED", label="ASM"];
+  "MmAccessFault" -> "MiCheckVirtualAddress";
+  "MmAccessFault" -> "MiCopyOnWrite";
+  "MmAccessFault" -> "MiDispatchFault";
+  "MmAccessFault" -> "MiResolveDemandZeroFault";
+  "MiDispatchFault" -> "MiResolveDemandZeroFault";
+  "MiDispatchFault" -> "MiResolveTransitionFault";
+  "MiDispatchFault" -> "MiResolveProtoPteFault";
+  "MiDispatchFault" -> "MiResolvePageFileFault";
+  "MiDispatchFault" -> "IoPageRead";
+  "MiDispatchFault" -> "MiWaitForInPageComplete";
+  "MiDispatchFault" -> "KeSetEvent";
+  "MiResolveDemandZeroFault" -> "MiEnsureAvailablePageOrWait";
+  "MiResolveDemandZeroFault" -> "MiRemoveZeroPageIfAny";
+  "MiResolveDemandZeroFault" -> "MiRemoveAnyPage";
+  "MiResolveDemandZeroFault" -> "MiInitializePfn";
+  "MiResolveDemandZeroFault" -> "MiAddValidPageToWorkingSet";
+  "MiResolveDemandZeroFault" -> "KeZeroSinglePage";
+}
+```
+
+**Gestion des événements.** Un accès à une page absente déclenche KiPageFault ; un chemin de lecture peut attendre la fin d'une I/O. Dans MiDispatchFault, IoPageRead, KeSetEvent et MiWaitForInPageComplete apparaissent sur des branches spécifiques ; ne pas lire ces trois appels comme une séquence universelle.
+
+**Invariants et pièges.** Respect des protections, cohérence PTE/PFN/TLB, synchronisation des structures de working set et PFN, accès paginable seulement au contexte permis.
+
+**Exercice de lecture.** Comparer un accès demand-zero avec une page en transition et un défaut nécessitant une I/O ; trouver les modifications de PTE et les sorties d'erreur.
+
+---
+
+<a id="04-scheduler"></a>
+
+## Scheduler (Ke) : du thread bloqué au processeur
+
+**Problème technique.** Comment partager les CPU, garantir la réactivité et réveiller un thread sans corruption des files entre processeurs ?
+
+**Théorie.** Le scheduler ordonnance les threads, pas directement les processus. KTHREAD porte l'état, la priorité et les données de wait ; KPRCB porte des données d'ordonnancement par CPU. Les priorités NT vont de 0 à 31, avec des classes variables et temps réel. L'affinité, le quantum, les priorités et les CPU disponibles influencent la sélection. Waiting → Ready ne veut pas dire Running immédiatement. Le deferred-ready réduit certains conflits de verrouillage.
+
+**Structures à inspecter :** `KTHREAD, KPROCESS, KPRCB, KWAIT_BLOCK, DISPATCHER_HEADER`.
+
+**Sources :** [ke/wait.c](WRK-v1.2/base/ntos/ke/wait.c) · [ke/waitsup.c](WRK-v1.2/base/ntos/ke/waitsup.c) · [ke/thredsup.c](WRK-v1.2/base/ntos/ke/thredsup.c) · [ke/thredobj.c](WRK-v1.2/base/ntos/ke/thredobj.c) · [ke/amd64/ctxswap.asm](WRK-v1.2/base/ntos/ke/amd64/ctxswap.asm) · [ke/amd64/clockint.asm](WRK-v1.2/base/ntos/ke/amd64/clockint.asm) · [ke/ki.h](WRK-v1.2/base/ntos/ke/ki.h).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+KeWaitForSingleObject
+├── KiWaitSatisfyOther
+├── KiInsertOrSignalTimer
+└── KiSwapThread
+    ├── KiSelectReadyThread
+    ├── KiProcessDeferredReadyList
+    │   └── KiDeferredReadyThread
+    │       ├── KiComputeNewPriority
+    │       └── KiRequestDispatchInterrupt
+    └── KiSwapContext [ASM : changement de contexte]
+KiUnwaitThread
+├── KiUnlinkThread
+└── KiReadyThread
+    └── KiInsertDeferredReadyList
+        └── KiProcessDeferredReadyList [asynchrone : traitement différé] (voir ailleurs)
+KiExitDispatcher
+├── KiProcessDeferredReadyList (voir ailleurs)
+├── KiSwapContext [ASM] (voir ailleurs)
+└── KiDeliverApc
+```
+
+### Graphe Graphviz — 04-scheduler
+
+```dot
+digraph 04_scheduler {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "KeWaitForSingleObject" [fillcolor="#DBEAFE", penwidth=2];
+  "KiUnwaitThread" [fillcolor="#DBEAFE", penwidth=2];
+  "KiExitDispatcher" [fillcolor="#DBEAFE", penwidth=2];
+  "KeWaitForSingleObject" -> "KiWaitSatisfyOther";
+  "KeWaitForSingleObject" -> "KiInsertOrSignalTimer";
+  "KeWaitForSingleObject" -> "KiSwapThread";
+  "KiSwapThread" -> "KiSelectReadyThread";
+  "KiSwapThread" -> "KiProcessDeferredReadyList";
+  "KiSwapThread" -> "KiSwapContext" [color="#7C3AED", label="ASM : changement de contexte"];
+  "KiUnwaitThread" -> "KiUnlinkThread";
+  "KiUnwaitThread" -> "KiReadyThread";
+  "KiReadyThread" -> "KiInsertDeferredReadyList";
+  "KiInsertDeferredReadyList" -> "KiProcessDeferredReadyList" [style=dashed, color="#B45309", label="asynchrone : traitement différé"];
+  "KiProcessDeferredReadyList" -> "KiDeferredReadyThread";
+  "KiDeferredReadyThread" -> "KiComputeNewPriority";
+  "KiDeferredReadyThread" -> "KiRequestDispatchInterrupt";
+  "KiExitDispatcher" -> "KiProcessDeferredReadyList";
+  "KiExitDispatcher" -> "KiSwapContext" [color="#7C3AED", label="ASM"];
+  "KiExitDispatcher" -> "KiDeliverApc";
+}
+```
+
+**Gestion des événements.** Le signal retire un thread de son attente (KiUnwaitThread), rend le thread éligible (KiReadyThread) puis le scheduler choisit éventuellement de le faire tourner. Un timeout, un APC et la satisfaction d'un objet peuvent mener à des résultats de wait différents.
+
+**Invariants et pièges.** État du thread et listes cohérents sous les protections du dispatcher ; éviter de bloquer à DISPATCH_LEVEL ; un réveil ne garantit pas une exécution immédiate.
+
+**Exercice de lecture.** Tracer les écritures de Thread->State, les listes deferred-ready et les décisions dans KiDeferredReadyThread. Comparer CPU local et CPU distant.
+
+---
+
+<a id="05-syscall"></a>
+
+## Syscall : franchissement contrôlé de la frontière utilisateur/noyau
+
+**Problème technique.** Comment autoriser un programme non privilégié à demander un service noyau sans lui permettre d'exécuter n'importe quelle adresse ?
+
+**Théorie.** Sous amd64, un stub ntdll (hors WRK) place le numéro de service et exécute SYSCALL. KiSystemCall64 bascule le contexte d'entrée, établit le trap frame, consulte la table de services et vérifie la limite avant un appel indirect. Les routines Nt* vérifient les arguments et les droits selon PreviousMode ; les routines Zw* appelées par le noyau peuvent avoir une sémantique de mode différente. x86 utilise d'autres entrées (SYSENTER ou INT 2Eh selon la configuration). Ne pas supposer un numéro de service identique entre versions.
+
+**Structures à inspecter :** `KTRAP_FRAME, KTHREAD, KSERVICE_TABLE_DESCRIPTOR, PreviousMode`.
+
+**Sources :** [ke/amd64/trap.asm](WRK-v1.2/base/ntos/ke/amd64/trap.asm) · [ke/amd64/services.tab](WRK-v1.2/base/ntos/ke/amd64/services.tab) · [ke/amd64/systable.asm](WRK-v1.2/base/ntos/ke/amd64/systable.asm) · [ke/amd64/sysstubs.asm](WRK-v1.2/base/ntos/ke/amd64/sysstubs.asm) · [ex/event.c](WRK-v1.2/base/ntos/ex/event.c) · [ob/obwait.c](WRK-v1.2/base/ntos/ob/obwait.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+ntdll!NtSetEvent (externe)
+└── KiSystemCall64 [concept / à vérifier : instruction SYSCALL]
+    ├── NtSetEvent [indirect : table de services, call r10]
+    │   ├── KeGetPreviousMode
+    │   ├── ObReferenceObjectByHandle
+    │   ├── KeSetEvent
+    │   └── ObDereferenceObject
+    ├── NtWaitForSingleObject [indirect : autre numéro de service]
+    │   ├── ObReferenceObjectByHandle (voir ailleurs)
+    │   └── KeWaitForSingleObject
+    └── KiConvertToGuiThread [ASM : branche spécifique]
+```
+
+### Graphe Graphviz — 05-syscall
+
+```dot
+digraph 05_syscall {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "ntdll!NtSetEvent (externe)" [fillcolor="#DBEAFE", penwidth=2];
+  "KiSystemCall64" [fillcolor="#DBEAFE", penwidth=2];
+  "ntdll!NtSetEvent (externe)" -> "KiSystemCall64" [style=dotted, color="#64748B", label="concept / à vérifier : instruction SYSCALL"];
+  "KiSystemCall64" -> "NtSetEvent" [style=dashed, color="#2563EB", label="indirect : table de services, call r10"];
+  "KiSystemCall64" -> "NtWaitForSingleObject" [style=dashed, color="#2563EB", label="indirect : autre numéro de service"];
+  "KiSystemCall64" -> "KiConvertToGuiThread" [color="#7C3AED", label="ASM : branche spécifique"];
+  "NtSetEvent" -> "KeGetPreviousMode";
+  "NtSetEvent" -> "ObReferenceObjectByHandle";
+  "NtSetEvent" -> "KeSetEvent";
+  "NtSetEvent" -> "ObDereferenceObject";
+  "NtWaitForSingleObject" -> "ObReferenceObjectByHandle";
+  "NtWaitForSingleObject" -> "KeWaitForSingleObject";
+}
+```
+
+**Gestion des événements.** NtSetEvent est une demande synchrone de signalement ; un thread réveillé peut être ordonnancé indépendamment. NtWaitForSingleObject peut suspendre le thread appelant avant le retour de syscall.
+
+**Invariants et pièges.** Valider les adresses utilisateur, traiter exceptions et erreurs NTSTATUS, vérifier les droits, ne jamais confondre mode d'exécution courant et PreviousMode.
+
+**Exercice de lecture.** Dans trap.asm, localiser swapgs, ThServiceTable, ThLimit, call r10 et KiSystemServiceExit ; suivre ensuite NtSetEvent en C.
+
+---
+
+<a id="06-security"></a>
+
+## Security Reference Monitor (Se) : décisions d'accès
+
+**Problème technique.** Comment décider si un sujet peut effectuer une action sur un objet en appliquant des droits cohérents ?
+
+**Théorie.** Le token contient notamment SID, groupes, privilèges et restrictions. Un SECURITY_DESCRIPTOR contient propriétaire, DACL et éventuellement SACL. La DACL gouverne l'accès discrétionnaire ; la SACL sert notamment à l'audit. Une DACL absente/nulle n'a pas la même signification qu'une DACL vide. Les droits génériques sont mappés vers des droits spécifiques. Le contrôle à l'ouverture et le contrôle de l'accès déjà accordé à un handle sont distincts.
+
+**Structures à inspecter :** `TOKEN, SID, ACL, ACE, SECURITY_DESCRIPTOR, SECURITY_SUBJECT_CONTEXT, ACCESS_MASK`.
+
+**Sources :** [se/accessck.c](WRK-v1.2/base/ntos/se/accessck.c) · [ob/obref.c](WRK-v1.2/base/ntos/ob/obref.c) · [ob/obinsert.c](WRK-v1.2/base/ntos/ob/obinsert.c) · [ob/obse.c](WRK-v1.2/base/ntos/ob/obse.c) · [io/iomgr/loadunld.c](WRK-v1.2/base/ntos/io/iomgr/loadunld.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+SeAccessCheck
+├── SeLockSubjectContext
+├── SepTokenIsOwner
+├── SepAccessCheck
+│   ├── SepSinglePrivilegeCheck
+│   ├── SeTokenIsRestricted
+│   ├── SepMaximumAccessCheck
+│   └── SepNormalAccessCheck
+└── SeUnlockSubjectContext
+ObReferenceObjectByHandle
+├── ExMapHandleToPointerEx
+├── SeComputeDeniedAccesses
+└── ObpAuditObjectAccess
+NtLoadDriver
+└── SeSinglePrivilegeCheck
+```
+
+### Graphe Graphviz — 06-security
+
+```dot
+digraph 06_security {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "SeAccessCheck" [fillcolor="#DBEAFE", penwidth=2];
+  "ObReferenceObjectByHandle" [fillcolor="#DBEAFE", penwidth=2];
+  "NtLoadDriver" [fillcolor="#DBEAFE", penwidth=2];
+  "SeAccessCheck" -> "SeLockSubjectContext";
+  "SeAccessCheck" -> "SepTokenIsOwner";
+  "SeAccessCheck" -> "SepAccessCheck";
+  "SeAccessCheck" -> "SeUnlockSubjectContext";
+  "SepAccessCheck" -> "SepSinglePrivilegeCheck";
+  "SepAccessCheck" -> "SeTokenIsRestricted";
+  "SepAccessCheck" -> "SepMaximumAccessCheck";
+  "SepAccessCheck" -> "SepNormalAccessCheck";
+  "ObReferenceObjectByHandle" -> "ExMapHandleToPointerEx";
+  "ObReferenceObjectByHandle" -> "SeComputeDeniedAccesses";
+  "ObReferenceObjectByHandle" -> "ObpAuditObjectAccess";
+  "NtLoadDriver" -> "SeSinglePrivilegeCheck";
+}
+```
+
+**Gestion des événements.** La sécurité décide si le handle permet de signaler un événement ou d'attendre dessus. Elle ne modifie pas directement la liste d'attente. Les événements d'audit ne sont pas des KEVENT.
+
+**Invariants et pièges.** Ne pas confondre authentification et autorisation ; préserver le mode d'accès, les privilèges requis et l'impersonation ; distinguer accès demandé, accordé et refusé.
+
+**Exercice de lecture.** Comparer SepNormalAccessCheck et SepMaximumAccessCheck puis suivre le contrôle des droits d'un handle dans ObReferenceObjectByHandle.
+
+---
+
+<a id="07-driver-management"></a>
+
+## Driver management (Io/Mm) : chargement et objets de pilotes
+
+**Problème technique.** Comment charger un module privilégié, publier ses objets, initialiser ses points d'entrée et gérer sa durée de vie ?
+
+**Théorie.** Un DRIVER_OBJECT décrit le pilote et ses callbacks ; un DEVICE_OBJECT représente une instance ou un endpoint de périphérique. Le registre Services fournit la configuration de chargement. Le Memory Manager mappe l'image PE ; l'I/O Manager prépare les objets et invoque le point d'entrée DriverEntry. Le chargeur peut passer par un worker système. PnP, gestion de l'alimentation et sources des pilotes matériels sont partiellement ou totalement absents du WRK.
+
+**Structures à inspecter :** `DRIVER_OBJECT, DEVICE_OBJECT, DRIVER_EXTENSION, LOADER_PARAMETER_BLOCK, IRP`.
+
+**Sources :** [io/iomgr/loadunld.c](WRK-v1.2/base/ntos/io/iomgr/loadunld.c) · [io/iomgr/internal.c](WRK-v1.2/base/ntos/io/iomgr/internal.c) · [io/iomgr/iosubs.c](WRK-v1.2/base/ntos/io/iomgr/iosubs.c) · [io/iomgr/ioinit.c](WRK-v1.2/base/ntos/io/iomgr/ioinit.c) · [ex/worker.c](WRK-v1.2/base/ntos/ex/worker.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+NtLoadDriver
+├── SeSinglePrivilegeCheck
+├── KeInitializeEvent
+├── IopLoadUnloadDriver
+│   ├── IopOpenRegistryKey
+│   ├── IopLoadDriver
+│   │   ├── MmLoadSystemImage
+│   │   ├── ObCreateObject
+│   │   ├── ObInsertObject
+│   │   ├── DriverObject->DriverInit [indirect : DriverEntry du module]
+│   │   └── MmFreeDriverInitialization
+│   └── KeSetEvent
+├── ExInitializeWorkItem
+├── ExQueueWorkItem
+│   └── IopLoadUnloadDriver [asynchrone : callback du worker] (voir ailleurs)
+└── KeWaitForSingleObject
+IoCreateDevice
+├── IopCreateDefaultDeviceSecurityDescriptor
+├── ObCreateObject (voir ailleurs)
+├── KeInitializeEvent (voir ailleurs)
+├── KeInitializeDeviceQueue
+└── ObInsertObject (voir ailleurs)
+DriverObject-
+└── DriverInit>IoCreateDevice [concept / à vérifier : si le pilote en a besoin]
+```
+
+### Graphe Graphviz — 07-driver-management
+
+```dot
+digraph 07_driver_management {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "NtLoadDriver" [fillcolor="#DBEAFE", penwidth=2];
+  "IoCreateDevice" [fillcolor="#DBEAFE", penwidth=2];
+  "NtLoadDriver" -> "SeSinglePrivilegeCheck";
+  "NtLoadDriver" -> "KeInitializeEvent";
+  "NtLoadDriver" -> "IopLoadUnloadDriver";
+  "NtLoadDriver" -> "ExInitializeWorkItem";
+  "NtLoadDriver" -> "ExQueueWorkItem";
+  "ExQueueWorkItem" -> "IopLoadUnloadDriver" [style=dashed, color="#B45309", label="asynchrone : callback du worker"];
+  "NtLoadDriver" -> "KeWaitForSingleObject";
+  "IopLoadUnloadDriver" -> "IopOpenRegistryKey";
+  "IopLoadUnloadDriver" -> "IopLoadDriver";
+  "IopLoadUnloadDriver" -> "KeSetEvent";
+  "IopLoadDriver" -> "MmLoadSystemImage";
+  "IopLoadDriver" -> "ObCreateObject";
+  "IopLoadDriver" -> "ObInsertObject";
+  "IopLoadDriver" -> "DriverObject->DriverInit" [style=dashed, color="#2563EB", label="indirect : DriverEntry du module"];
+  "IopLoadDriver" -> "MmFreeDriverInitialization";
+  "DriverObject-" -> "DriverInit>IoCreateDevice" [style=dotted, color="#64748B", label="concept / à vérifier : si le pilote en a besoin"];
+  "IoCreateDevice" -> "IopCreateDefaultDeviceSecurityDescriptor";
+  "IoCreateDevice" -> "ObCreateObject";
+  "IoCreateDevice" -> "KeInitializeEvent";
+  "IoCreateDevice" -> "KeInitializeDeviceQueue";
+  "IoCreateDevice" -> "ObInsertObject";
+}
+```
+
+**Gestion des événements.** Le demandeur peut bloquer sur loadPacket.Event. Le callback IopLoadUnloadDriver stocke le résultat et signale l'événement ; le thread d'origine peut reprendre. Le chemin direct et le chemin worker sont alternatifs.
+
+**Invariants et pièges.** Vérifier le privilège de chargement, la réussite de DriverEntry et les durées de vie de l'image, du driver et de ses devices ; ne pas décharger un module dont des callbacks restent actifs.
+
+**Exercice de lecture.** Lire NtLoadDriver puis IopLoadUnloadDriver et IopLoadDriver : localiser la branche worker, l'adresse du point d'entrée et l'initialisation de MajorFunction.
+
+---
+
+<a id="08-io"></a>
+
+## I/O Manager : IRP, dispatch et complétion
+
+**Problème technique.** Comment faire circuler une requête entre couches de pilotes, prendre en charge les opérations asynchrones et retourner le résultat au bon appelant ?
+
+**Théorie.** Un IRP contient l'état de la requête (IoStatus), ses buffers ou MDL et des IO_STACK_LOCATION. Chaque niveau traite ou transmet la requête à la couche suivante. Le champ MajorFunction sélectionne le callback du driver. Fast I/O peut éviter un IRP sur certaines branches ; buffered, direct et neither I/O n'ont pas la même gestion de buffers. STATUS_PENDING ne signifie pas un échec. La complétion remonte la pile, invoque des callbacks et peut remettre le traitement final au contexte du thread demandeur via APC.
+
+**Structures à inspecter :** `IRP, IO_STACK_LOCATION, FILE_OBJECT, DEVICE_OBJECT, IO_STATUS_BLOCK, MDL`.
+
+**Sources :** [io/iomgr/read.c](WRK-v1.2/base/ntos/io/iomgr/read.c) · [io/iomgr/internal.c](WRK-v1.2/base/ntos/io/iomgr/internal.c) · [io/iomgr/iosubs.c](WRK-v1.2/base/ntos/io/iomgr/iosubs.c) · [ke/apcobj.c](WRK-v1.2/base/ntos/ke/apcobj.c) · [ke/apcsup.c](WRK-v1.2/base/ntos/ke/apcsup.c) · [ke/wait.c](WRK-v1.2/base/ntos/ke/wait.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+NtReadFile
+├── ObReferenceObjectByHandle
+├── IoGetRelatedDeviceObject
+├── KeClearEvent
+├── IopAllocateIrp
+├── IoGetNextIrpStackLocation
+├── IoAllocateMdl
+├── MmProbeAndLockPages
+└── IopSynchronousServiceTail
+    ├── IoCallDriver
+    │   └── IofCallDriver
+    │       ├── IopfCallDriver
+    │       │   └── MajorFunction[IRP_MJ_READ] [indirect : dispatch ; corps C non localisé ici]
+    │       │       └── IofCompleteRequest [concept / à vérifier : le pilote complète ou transmet]
+    │       │           └── pIofCompleteRequest [indirect : pointeur de complétion]
+    │       │               └── IopfCompleteRequest [indirect : implémentation normale]
+    │       │                   ├── CompletionRoutine [indirect : remontée de pile]
+    │       │                   ├── KeInitializeApc
+    │       │                   ├── KeInsertQueueApc
+    │       │                   │   └── KiInsertQueueApc
+    │       │                   │       └── IopCompleteRequest [asynchrone : APC de complétion selon le chemin]
+    │       │                   ├── KeSetEvent
+    │       │                   └── IoFreeIrp
+    │       └── pIofCallDriver [indirect : branche instrumentation]
+    ├── KeWaitForSingleObject
+    └── IopCompleteRequest (voir ailleurs)
+```
+
+### Graphe Graphviz — 08-io
+
+```dot
+digraph 08_io {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "NtReadFile" [fillcolor="#DBEAFE", penwidth=2];
+  "IofCompleteRequest" [fillcolor="#DBEAFE", penwidth=2];
+  "NtReadFile" -> "ObReferenceObjectByHandle";
+  "NtReadFile" -> "IoGetRelatedDeviceObject";
+  "NtReadFile" -> "KeClearEvent";
+  "NtReadFile" -> "IopAllocateIrp";
+  "NtReadFile" -> "IoGetNextIrpStackLocation";
+  "NtReadFile" -> "IoAllocateMdl";
+  "NtReadFile" -> "MmProbeAndLockPages";
+  "NtReadFile" -> "IopSynchronousServiceTail";
+  "IopSynchronousServiceTail" -> "IoCallDriver";
+  "IoCallDriver" -> "IofCallDriver";
+  "IofCallDriver" -> "IopfCallDriver";
+  "IofCallDriver" -> "pIofCallDriver" [style=dashed, color="#2563EB", label="indirect : branche instrumentation"];
+  "IopfCallDriver" -> "MajorFunction[IRP_MJ_READ]" [style=dashed, color="#2563EB", label="indirect : dispatch ; corps C non localisé ici"];
+  "MajorFunction[IRP_MJ_READ]" -> "IofCompleteRequest" [style=dotted, color="#64748B", label="concept / à vérifier : le pilote complète ou transmet"];
+  "IopSynchronousServiceTail" -> "KeWaitForSingleObject";
+  "IopSynchronousServiceTail" -> "IopCompleteRequest";
+  "IofCompleteRequest" -> "pIofCompleteRequest" [style=dashed, color="#2563EB", label="indirect : pointeur de complétion"];
+  "pIofCompleteRequest" -> "IopfCompleteRequest" [style=dashed, color="#2563EB", label="indirect : implémentation normale"];
+  "IopfCompleteRequest" -> "CompletionRoutine" [style=dashed, color="#2563EB", label="indirect : remontée de pile"];
+  "IopfCompleteRequest" -> "KeInitializeApc";
+  "IopfCompleteRequest" -> "KeInsertQueueApc";
+  "KeInsertQueueApc" -> "KiInsertQueueApc";
+  "KiInsertQueueApc" -> "IopCompleteRequest" [style=dashed, color="#B45309", label="asynchrone : APC de complétion selon le chemin"];
+  "IopfCompleteRequest" -> "KeSetEvent";
+  "IopfCompleteRequest" -> "IoFreeIrp";
+}
+```
+
+**Gestion des événements.** Une I/O synchrone peut bloquer dans IopSynchronousServiceTail ; une I/O asynchrone peut retourner STATUS_PENDING. Un événement utilisateur, un FILE_OBJECT, un APC ou un port de complétion peuvent intervenir selon la configuration. Les chemins de complétion directe et par APC sont alternatifs ; tous les IRP ne passent pas par chaque nœud.
+
+**Invariants et pièges.** Ne pas compléter deux fois un IRP ; garder les buffers valides ; respecter l'ownership, les callbacks, l'annulation et le contrat de pending ; une completion routine peut arrêter temporairement la remontée.
+
+**Exercice de lecture.** Suivre une lecture qui ne prend pas Fast I/O. Repérer l'initialisation de l'IRP, le test STATUS_PENDING, les callbacks et les branches KeSetEvent/KeInsertQueueApc.
+
+---
+
+<a id="09-cache"></a>
+
+## Cache Manager (Cc) : cache de fichiers et write-back
+
+**Problème technique.** Comment éviter des accès disque répétés tout en gardant cohérentes les pages mises en cache et les fichiers ?
+
+**Théorie.** Le Cache Manager travaille avec le Memory Manager sur des vues de fichiers. VACB associe une portion de fichier à une adresse virtuelle du cache ; SHARED_CACHE_MAP suit l'état partagé. Une lecture cachée peut déclencher un page fault ; la prélecture anticipe des accès. Les écritures modifient des pages qui peuvent être flushées plus tard par le lazy writer. Une écriture cachée n'implique pas que les données soient durables sur le disque ; les contrats du filesystem et du stockage comptent.
+
+**Structures à inspecter :** `SHARED_CACHE_MAP, PRIVATE_CACHE_MAP, VACB, BCB, FILE_OBJECT, SECTION_OBJECT_POINTERS`.
+
+**Sources :** [cache/copysup.c](WRK-v1.2/base/ntos/cache/copysup.c) · [cache/lazyrite.c](WRK-v1.2/base/ntos/cache/lazyrite.c) · [cache/vacbsup.c](WRK-v1.2/base/ntos/cache/vacbsup.c) · [cache/pinsup.c](WRK-v1.2/base/ntos/cache/pinsup.c) · [cache/fssup.c](WRK-v1.2/base/ntos/cache/fssup.c) · [mm/pagfault.c](WRK-v1.2/base/ntos/mm/pagfault.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+CcCopyRead
+├── MmCheckCachedPageState
+├── CcScheduleReadAhead
+├── CcGetVirtualAddress
+├── CcPinFileData
+├── RtlCopyBytes
+│   └── KiPageFault [concept / à vérifier : si page non résidente]
+│       └── MmAccessFault [ASM]
+├── CcFreeVirtualAddress
+└── CcUnpinFileData
+CcCopyWrite
+├── ExAcquireFastLock
+├── RtlCopyBytes (voir ailleurs)
+├── CcMapAndCopy
+├── ExAcquireFastMutex
+└── ExReleaseFastMutex
+CcLazyWriteScan
+└── KeSetTimer
+    └── Expiration du timer [asynchrone]
+        └── Travail lazy writer [concept / à vérifier : planification de fond]
+```
+
+### Graphe Graphviz — 09-cache
+
+```dot
+digraph 09_cache {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "CcCopyRead" [fillcolor="#DBEAFE", penwidth=2];
+  "CcCopyWrite" [fillcolor="#DBEAFE", penwidth=2];
+  "CcLazyWriteScan" [fillcolor="#DBEAFE", penwidth=2];
+  "CcCopyRead" -> "MmCheckCachedPageState";
+  "CcCopyRead" -> "CcScheduleReadAhead";
+  "CcCopyRead" -> "CcGetVirtualAddress";
+  "CcCopyRead" -> "CcPinFileData";
+  "CcCopyRead" -> "RtlCopyBytes";
+  "CcCopyRead" -> "CcFreeVirtualAddress";
+  "CcCopyRead" -> "CcUnpinFileData";
+  "CcCopyWrite" -> "ExAcquireFastLock";
+  "CcCopyWrite" -> "RtlCopyBytes";
+  "CcCopyWrite" -> "CcMapAndCopy";
+  "CcCopyWrite" -> "ExAcquireFastMutex";
+  "CcCopyWrite" -> "ExReleaseFastMutex";
+  "CcLazyWriteScan" -> "KeSetTimer";
+  "KeSetTimer" -> "Expiration du timer" [style=dashed, color="#B45309", label="asynchrone"];
+  "Expiration du timer" -> "Travail lazy writer" [style=dotted, color="#64748B", label="concept / à vérifier : planification de fond"];
+  "RtlCopyBytes" -> "KiPageFault" [style=dotted, color="#64748B", label="concept / à vérifier : si page non résidente"];
+  "KiPageFault" -> "MmAccessFault" [color="#7C3AED", label="ASM"];
+}
+```
+
+**Gestion des événements.** Le timer déclenche périodiquement du travail de fond. La lecture peut dépendre d'une I/O de pagination ; les callbacks filesystem et les événements de synchronisation empêchent certaines races entre flush et modification. Ne pas confondre cache fichier et caches CPU.
+
+**Invariants et pièges.** Les vues doivent rester valides pendant leur utilisation ; gérer les dirty pages, les verrous et les échecs de flush ; le code appelant doit respecter la possibilité d'attendre.
+
+**Exercice de lecture.** Comparer les chemins Wait=TRUE/FALSE de CcCopyRead et CcCopyWrite ; lire lazyrite.c pour identifier les files de travail et les callbacks.
+
+---
+
+<a id="10-mutex"></a>
+
+## Mutex, mutant et synchronisation : exclure les accès concurrents
+
+**Problème technique.** Comment rendre atomique une opération partagée et permettre l'attente sans gaspiller le CPU ni provoquer de deadlock ?
+
+**Théorie.** Le mutex NT (KMUTANT) est un objet dispatcher avec propriétaire et récursion ; son état permet l'acquisition ou l'attente. Un mutant exposé par Nt* peut signaler un abandon de propriétaire. Un FAST_MUTEX, un guarded mutex, un push lock, un ERESOURCE et un spin lock ont des contrats distincts. Un spin lock ne doit pas servir à dormir ; l'IRQL et la désactivation d'APC varient selon le mécanisme. Un événement n'a pas de propriétaire et ne remplace pas un mutex.
+
+**Structures à inspecter :** `KMUTANT, DISPATCHER_HEADER, KTHREAD, KWAIT_BLOCK, FAST_MUTEX, KSPIN_LOCK`.
+
+**Sources :** [ex/mutant.c](WRK-v1.2/base/ntos/ex/mutant.c) · [ke/mutntobj.c](WRK-v1.2/base/ntos/ke/mutntobj.c) · [ke/wait.c](WRK-v1.2/base/ntos/ke/wait.c) · [ke/waitsup.c](WRK-v1.2/base/ntos/ke/waitsup.c) · [ex/fmutexc.c](WRK-v1.2/base/ntos/ex/fmutexc.c) · [ex/pushlock.c](WRK-v1.2/base/ntos/ex/pushlock.c) · [ex/resource.c](WRK-v1.2/base/ntos/ex/resource.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+NtReleaseMutant
+├── ObReferenceObjectByHandle
+├── KeReleaseMutant
+│   ├── KiLockDispatcherDatabase
+│   ├── KeGetCurrentThread
+│   ├── KiWaitTest
+│   │   ├── KiWaitSatisfyAny
+│   │   └── KiUnwaitThread
+│   │       ├── KiUnlinkThread
+│   │       └── KiReadyThread
+│   └── KiUnlockDispatcherDatabase
+└── ObDereferenceObject
+KeWaitForSingleObject
+├── KiWaitSatisfyMutant
+└── KiSwapThread
+```
+
+### Graphe Graphviz — 10-mutex
+
+```dot
+digraph 10_mutex {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "NtReleaseMutant" [fillcolor="#DBEAFE", penwidth=2];
+  "KeWaitForSingleObject" [fillcolor="#DBEAFE", penwidth=2];
+  "NtReleaseMutant" -> "ObReferenceObjectByHandle";
+  "NtReleaseMutant" -> "KeReleaseMutant";
+  "NtReleaseMutant" -> "ObDereferenceObject";
+  "KeReleaseMutant" -> "KiLockDispatcherDatabase";
+  "KeReleaseMutant" -> "KeGetCurrentThread";
+  "KeReleaseMutant" -> "KiWaitTest";
+  "KeReleaseMutant" -> "KiUnlockDispatcherDatabase";
+  "KiWaitTest" -> "KiWaitSatisfyAny";
+  "KiWaitTest" -> "KiUnwaitThread";
+  "KiUnwaitThread" -> "KiUnlinkThread";
+  "KiUnwaitThread" -> "KiReadyThread";
+  "KeWaitForSingleObject" -> "KiWaitSatisfyMutant";
+  "KeWaitForSingleObject" -> "KiSwapThread";
+}
+```
+
+**Gestion des événements.** Lors de la dernière libération d'un mutant, le dispatcher peut satisfaire une attente. L'état du verrou et le propriétaire changent selon la logique d'acquisition, pas simplement lorsque le thread devient Ready.
+
+**Invariants et pièges.** Respecter le propriétaire et la récursion ; définir un ordre d'acquisition ; éviter les attentes à IRQL élevé ; séparer protection des données et notification de changement d'état.
+
+**Exercice de lecture.** Lire les tests OwnerThread, SignalState et Abandoned dans mutntobj.c ; comparer avec KeSetEvent et les fast mutex.
+
+---
+
+<a id="11-interruptions"></a>
+
+## Interruptions, ISR, DPC et APC
+
+**Problème technique.** Comment traiter un événement matériel rapidement sans bloquer le processeur au niveau d'interruption ?
+
+**Théorie.** Une interruption matérielle est asynchrone par rapport au thread courant ; une exception CPU est liée à une instruction ; une syscall est une entrée volontaire. L'IDT mène à un handler. KINTERRUPT porte le callback ISR ; la HAL abstrait une partie du contrôleur d'interruptions. L'ISR reconnaît la source et peut programmer un DPC. Le DPC s'exécute généralement à DISPATCH_LEVEL ; un APC s'exécute dans le contexte d'un thread et obéit à des conditions de délivrance. Les IRQL ne sont ni les priorités de thread ni des niveaux de privilège CPU.
+
+**Structures à inspecter :** `KINTERRUPT, KDPC, KAPC, KPRCB, KTRAP_FRAME, IDT`.
+
+**Sources :** [ke/amd64/intobj.c](WRK-v1.2/base/ntos/ke/amd64/intobj.c) · [ke/amd64/intsup.asm](WRK-v1.2/base/ntos/ke/amd64/intsup.asm) · [ke/amd64/dpcint.asm](WRK-v1.2/base/ntos/ke/amd64/dpcint.asm) · [ke/dpcobj.c](WRK-v1.2/base/ntos/ke/dpcobj.c) · [ke/dpcsup.c](WRK-v1.2/base/ntos/ke/dpcsup.c) · [ke/apcobj.c](WRK-v1.2/base/ntos/ke/apcobj.c) · [ke/apcsup.c](WRK-v1.2/base/ntos/ke/apcsup.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+KeConnectInterrupt
+├── HalVectorToIDTEntry
+├── KeSetIdtHandlerAddress
+└── HalEnableSystemInterrupt
+IRQ matériel
+└── KiInterruptDispatch [concept / à vérifier : IDT ; variante possible]
+    └── ISR du pilote [indirect : InServiceRoutine]
+        └── KeInsertQueueDpc [concept / à vérifier : si nécessaire]
+            ├── KeRaiseIrql
+            ├── KiSelectDpcData
+            ├── KiAcquireSpinLock
+            ├── KiRequestSoftwareInterrupt
+            │   └── KiRetireDpcList [asynchrone : via interruption/dispatch DPC]
+            │       ├── KiTimerExpiration
+            │       ├── Routine DPC [indirect : callback différé]
+            │       │   ├── KeSetEvent [concept / à vérifier : si travail terminé]
+            │       │   └── IofCompleteRequest [concept / à vérifier : si IRP terminé]
+            │       └── KiProcessDeferredReadyList
+            └── KiSendSoftwareInterrupt
+```
+
+### Graphe Graphviz — 11-interruptions
+
+```dot
+digraph 11_interruptions {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "KeConnectInterrupt" [fillcolor="#DBEAFE", penwidth=2];
+  "IRQ matériel" [fillcolor="#DBEAFE", penwidth=2];
+  "KeInsertQueueDpc" [fillcolor="#DBEAFE", penwidth=2];
+  "KeConnectInterrupt" -> "HalVectorToIDTEntry";
+  "KeConnectInterrupt" -> "KeSetIdtHandlerAddress";
+  "KeConnectInterrupt" -> "HalEnableSystemInterrupt";
+  "IRQ matériel" -> "KiInterruptDispatch" [style=dotted, color="#64748B", label="concept / à vérifier : IDT ; variante possible"];
+  "KiInterruptDispatch" -> "ISR du pilote" [style=dashed, color="#2563EB", label="indirect : InServiceRoutine"];
+  "ISR du pilote" -> "KeInsertQueueDpc" [style=dotted, color="#64748B", label="concept / à vérifier : si nécessaire"];
+  "KeInsertQueueDpc" -> "KeRaiseIrql";
+  "KeInsertQueueDpc" -> "KiSelectDpcData";
+  "KeInsertQueueDpc" -> "KiAcquireSpinLock";
+  "KeInsertQueueDpc" -> "KiRequestSoftwareInterrupt";
+  "KeInsertQueueDpc" -> "KiSendSoftwareInterrupt";
+  "KiRequestSoftwareInterrupt" -> "KiRetireDpcList" [style=dashed, color="#B45309", label="asynchrone : via interruption/dispatch DPC"];
+  "KiRetireDpcList" -> "KiTimerExpiration";
+  "KiRetireDpcList" -> "Routine DPC" [style=dashed, color="#2563EB", label="indirect : callback différé"];
+  "KiRetireDpcList" -> "KiProcessDeferredReadyList";
+  "Routine DPC" -> "KeSetEvent" [style=dotted, color="#64748B", label="concept / à vérifier : si travail terminé"];
+  "Routine DPC" -> "IofCompleteRequest" [style=dotted, color="#64748B", label="concept / à vérifier : si IRP terminé"];
+}
+```
+
+**Gestion des événements.** Une IRQ ne signale pas automatiquement un KEVENT. Le pilote choisit le traitement ; il peut différer le travail par DPC, terminer un IRP ou notifier un événement. Un DPC ordinaire ne doit pas attendre un objet avec timeout non nul. Reporter le travail bloquant vers un worker à PASSIVE_LEVEL.
+
+**Invariants et pièges.** ISR courte, données accessibles à l'IRQL courant, protection des données partagées, pas de wait bloquant à DIRQL/DISPATCH_LEVEL, ne pas confondre ISR et DPC.
+
+**Exercice de lecture.** Dans intsup.asm, repérer l'appel indirect InServiceRoutine. Dans dpcobj.c et dpcsup.c, repérer mise en file, choix du CPU, traitement et callback.
+
+---
+
+<a id="12-driver-models"></a>
+
+## Driver models : legacy NT, WDM, filtres, KMDF et UMDF
+
+**Problème technique.** Comment normaliser l'interface entre périphériques et OS tout en séparant les responsabilités et le cycle de vie des couches ?
+
+**Théorie.** Un driver legacy NT enregistre ses points d'entrée et crée éventuellement des devices sans participer au modèle PnP WDM complet. WDM structure une pile PDO (bus), FDO (fonction) et Filter DO ; les requêtes descendent et les complétions remontent. WDF (KMDF noyau, UMDF utilisateur) ajoute une abstraction à callbacks, files, objets et gestion de durée de vie. Le WRK v1.2 permet d'étudier le socle NT/WDM, pas l'implémentation des frameworks WDF ni la totalité PnP/Power. Les miniports et minifiltres dépendent de frameworks spécialisés non fournis.
+
+**Structures à inspecter :** `DRIVER_OBJECT, DEVICE_OBJECT, IRP, IO_STACK_LOCATION ; WDFDEVICE et WDFQUEUE (externes)`.
+
+**Sources :** [io/iomgr/iosubs.c](WRK-v1.2/base/ntos/io/iomgr/iosubs.c) · [io/iomgr/internal.c](WRK-v1.2/base/ntos/io/iomgr/internal.c) · [io/iomgr/read.c](WRK-v1.2/base/ntos/io/iomgr/read.c) · [io/iomgr/ioinit.c](WRK-v1.2/base/ntos/io/iomgr/ioinit.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+DriverEntry (externe)
+├── IoCreateDevice [concept / à vérifier : legacy / FDO / filtre selon cas]
+├── MajorFunction[IRP_MJ_*] [concept / à vérifier : enregistrement de callbacks]
+└── AddDevice [concept / à vérifier : enregistrement WDM, pas appel direct]
+    ├── IoCreateDevice [concept / à vérifier : callback PnP] (voir ailleurs)
+    └── IoAttachDeviceToDeviceStack [concept / à vérifier : pile WDM]
+IofCallDriver
+└── IopfCallDriver
+    └── Dispatch du pilote supérieur [indirect : sélection MajorFunction]
+        └── Dispatch du pilote inférieur [concept / à vérifier : transfert via IoCallDriver]
+            └── IofCompleteRequest [concept / à vérifier : complétion]
+                └── pIofCompleteRequest [indirect]
+                    └── IopfCompleteRequest [indirect]
+                        └── CompletionRoutine [indirect : remontée]
+KMDF / UMDF (externes)
+└── EvtIoRead (exemple) [concept / à vérifier : callback framework]
+```
+
+### Graphe Graphviz — 12-driver-models
+
+```dot
+digraph 12_driver_models {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "DriverEntry (externe)" [fillcolor="#DBEAFE", penwidth=2];
+  "IofCallDriver" [fillcolor="#DBEAFE", penwidth=2];
+  "DriverEntry (externe)" -> "IoCreateDevice" [style=dotted, color="#64748B", label="concept / à vérifier : legacy / FDO / filtre selon cas"];
+  "DriverEntry (externe)" -> "MajorFunction[IRP_MJ_*]" [style=dotted, color="#64748B", label="concept / à vérifier : enregistrement de callbacks"];
+  "DriverEntry (externe)" -> "AddDevice" [style=dotted, color="#64748B", label="concept / à vérifier : enregistrement WDM, pas appel direct"];
+  "AddDevice" -> "IoCreateDevice" [style=dotted, color="#64748B", label="concept / à vérifier : callback PnP"];
+  "AddDevice" -> "IoAttachDeviceToDeviceStack" [style=dotted, color="#64748B", label="concept / à vérifier : pile WDM"];
+  "IofCallDriver" -> "IopfCallDriver";
+  "IopfCallDriver" -> "Dispatch du pilote supérieur" [style=dashed, color="#2563EB", label="indirect : sélection MajorFunction"];
+  "Dispatch du pilote supérieur" -> "Dispatch du pilote inférieur" [style=dotted, color="#64748B", label="concept / à vérifier : transfert via IoCallDriver"];
+  "Dispatch du pilote inférieur" -> "IofCompleteRequest" [style=dotted, color="#64748B", label="concept / à vérifier : complétion"];
+  "IofCompleteRequest" -> "pIofCompleteRequest" [style=dashed, color="#2563EB", label="indirect"];
+  "pIofCompleteRequest" -> "IopfCompleteRequest" [style=dashed, color="#2563EB", label="indirect"];
+  "IopfCompleteRequest" -> "CompletionRoutine" [style=dashed, color="#2563EB", label="indirect : remontée"];
+  "KMDF / UMDF (externes)" -> "EvtIoRead (exemple)" [style=dotted, color="#64748B", label="concept / à vérifier : callback framework"];
+}
+```
+
+**Gestion des événements.** Un driver WDM peut recevoir des IRP de lecture, PnP ou Power, qui ne sont pas des KEVENT. Il peut aussi utiliser des ISR, DPC, événements, queues et routines de complétion. KMDF/UMDF ajoutent leurs propres callbacks et contrats ; EvtIoRead ne se trouve pas dans le code WRK.
+
+**Invariants et pièges.** Respecter le modèle du driver, l'ordre PnP/Power, la pile, la durée de vie des devices, les callbacks et l'IRQL. Les nœuds externes ne sont pas une preuve d'implémentation dans ce dépôt.
+
+**Exercice de lecture.** Dans internal.c, localiser l'affectation de DriverInit et MajorFunction. Comparer avec le modèle WDM décrit par Microsoft Learn.
+
+---
+
+<a id="13-events"></a>
+
+## Événements : signalement, wait, timeout et reprise
+
+**Problème technique.** Comment notifier un thread sans perdre la synchronisation entre le test d'état et l'inscription en attente ?
+
+**Théorie.** KEVENT est un objet dispatcher avec SignalState et WaitListHead. NotificationEvent (manual-reset) reste signalé jusqu'au reset et peut libérer plusieurs attentes ; SynchronizationEvent (auto-reset) satisfait une attente éligible et consomme le signal. Si personne n'attend, un signal peut rester disponible. Un événement binaire ne compte pas les occurrences : plusieurs SetEvent peuvent se fusionner. KeWaitForSingleObject vérifie l'état, sinon prépare KWAIT_BLOCK et un éventuel timer, puis cède le CPU. Les listes et l'état sont synchronisés sous les protections du dispatcher. KeSetEvent peut réveiller sans changer immédiatement de contexte ; son argument Wait implique un contrat spécifique si TRUE.
+
+**Structures à inspecter :** `KEVENT, DISPATCHER_HEADER, KWAIT_BLOCK, KTHREAD, KTIMER, KPRCB`.
+
+**Sources :** [ex/event.c](WRK-v1.2/base/ntos/ex/event.c) · [ob/obwait.c](WRK-v1.2/base/ntos/ob/obwait.c) · [ke/eventobj.c](WRK-v1.2/base/ntos/ke/eventobj.c) · [ke/wait.c](WRK-v1.2/base/ntos/ke/wait.c) · [ke/ki.h](WRK-v1.2/base/ntos/ke/ki.h) · [ke/waitsup.c](WRK-v1.2/base/ntos/ke/waitsup.c) · [ke/thredsup.c](WRK-v1.2/base/ntos/ke/thredsup.c) · [ke/timersup.c](WRK-v1.2/base/ntos/ke/timersup.c).
+
+### Arborescence haut niveau → bas niveau (sélection)
+
+```text
+NtCreateEvent
+├── ObCreateObject
+├── KeInitializeEvent
+└── ObInsertObject
+NtWaitForSingleObject
+├── ObReferenceObjectByHandle
+└── KeWaitForSingleObject
+    ├── KiWaitSatisfyOther
+    ├── KiInsertOrSignalTimer
+    └── KiSwapThread
+NtSetEvent
+├── ObReferenceObjectByHandle (voir ailleurs)
+├── KeSetEvent
+│   ├── KiLockDispatcherDatabase
+│   ├── KiWaitTestWithoutSideEffects
+│   │   └── KiUnwaitThread
+│   │       ├── KiUnlinkThread
+│   │       └── KiReadyThread
+│   │           └── KiInsertDeferredReadyList
+│   │               └── KiProcessDeferredReadyList [asynchrone : traitement ultérieur]
+│   │                   └── KiDeferredReadyThread
+│   │                       └── KiRequestDispatchInterrupt
+│   ├── KiWaitTestSynchronizationObject
+│   │   └── KiUnwaitThread (voir ailleurs)
+│   └── KiUnlockDispatcherDatabase
+└── ObDereferenceObject
+KiExitDispatcher
+├── KiProcessDeferredReadyList (voir ailleurs)
+└── KiSwapContext [ASM : si changement de contexte]
+```
+
+### Graphe Graphviz — 13-events
+
+```dot
+digraph 13_events {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "NtCreateEvent" [fillcolor="#DBEAFE", penwidth=2];
+  "NtWaitForSingleObject" [fillcolor="#DBEAFE", penwidth=2];
+  "NtSetEvent" [fillcolor="#DBEAFE", penwidth=2];
+  "KiExitDispatcher" [fillcolor="#DBEAFE", penwidth=2];
+  "NtCreateEvent" -> "ObCreateObject";
+  "NtCreateEvent" -> "KeInitializeEvent";
+  "NtCreateEvent" -> "ObInsertObject";
+  "NtWaitForSingleObject" -> "ObReferenceObjectByHandle";
+  "NtWaitForSingleObject" -> "KeWaitForSingleObject";
+  "KeWaitForSingleObject" -> "KiWaitSatisfyOther";
+  "KeWaitForSingleObject" -> "KiInsertOrSignalTimer";
+  "KeWaitForSingleObject" -> "KiSwapThread";
+  "NtSetEvent" -> "ObReferenceObjectByHandle";
+  "NtSetEvent" -> "KeSetEvent";
+  "KeSetEvent" -> "KiLockDispatcherDatabase";
+  "KeSetEvent" -> "KiWaitTestWithoutSideEffects";
+  "KeSetEvent" -> "KiWaitTestSynchronizationObject";
+  "KiWaitTestWithoutSideEffects" -> "KiUnwaitThread";
+  "KiWaitTestSynchronizationObject" -> "KiUnwaitThread";
+  "KiUnwaitThread" -> "KiUnlinkThread";
+  "KiUnwaitThread" -> "KiReadyThread";
+  "KiReadyThread" -> "KiInsertDeferredReadyList";
+  "KeSetEvent" -> "KiUnlockDispatcherDatabase";
+  "KiInsertDeferredReadyList" -> "KiProcessDeferredReadyList" [style=dashed, color="#B45309", label="asynchrone : traitement ultérieur"];
+  "KiExitDispatcher" -> "KiProcessDeferredReadyList";
+  "KiProcessDeferredReadyList" -> "KiDeferredReadyThread";
+  "KiExitDispatcher" -> "KiSwapContext" [color="#7C3AED", label="ASM : si changement de contexte"];
+  "KiDeferredReadyThread" -> "KiRequestDispatchInterrupt";
+  "NtSetEvent" -> "ObDereferenceObject";
+}
+```
+
+**Gestion des événements.** Exemple : T1 attend un auto-reset event initialement non signalé ; T2 appelle NtSetEvent. Si T1 est éligible, KiWaitTestSynchronizationObject retire son attente via KiUnwaitThread et le rend prêt. T1 reprend seulement lorsque planifié. Pour un manual-reset event, KiWaitTestWithoutSideEffects peut satisfaire plusieurs attentes. En cas de timeout ou wait alertable, le retour peut différer de STATUS_SUCCESS.
+
+**Invariants et pièges.** Prévenir les lost wakeups en utilisant le protocole de wait et une condition protégée ; un signal n'est pas une file de messages ; tenir compte des waits multiples, timeout, APC, reset et races.
+
+**Exercice de lecture.** Comparer KeSetEvent avec KeResetEvent/KeClearEvent ; lire les deux helpers de ki.h et les branches de KeWaitForSingleObject. Suivre T1 et T2 séparément.
+
+---
+
+<a id="14-transversal"></a>
+
+## 14. Scénario transversal : IRQ → I/O → événement → scheduler
+
+Cas pédagogique : lecture non satisfaite immédiatement, pilote matériel qui termine la requête après une interruption. Le driver et le matériel sont extérieurs au WRK. On distingue les deux flux suivants.
+
+1. T1 (PASSIVE_LEVEL en général) soumet une lecture. Si le chemin synchrone attend et que la condition n'est pas satisfaite, il devient Waiting.
+2. Le périphérique signale une IRQ ; l'ISR (DIRQL) peut programmer un DPC puis revenir.
+3. Le DPC (DISPATCH_LEVEL en général) peut compléter l'IRP ; l'I/O Manager déroule la pile, éventuellement met en file un APC de complétion.
+4. Selon le type d'I/O, la complétion signale un objet approprié, met à jour le résultat ou notifie une autre forme de complétion. Le wait doit porter sur l'objet effectivement signalé : un UserEvent, un événement de FILE_OBJECT ou un autre objet selon le chemin.
+5. Le dispatcher rend T1 Ready ; le scheduler choisit quand il devient Running. T1 vérifie le résultat, puis le service retourne. Un chemin avec APC de complétion ne doit pas être assimilé au chemin direct KeSetEvent.
+
+```text
+T1 : appel NtReadFile
+└── NtReadFile [concept / à vérifier]
+    └── IopSynchronousServiceTail
+        ├── IoCallDriver
+        │   └── IofCallDriver
+        │       └── IopfCallDriver
+        │           └── Dispatch du pilote [indirect : IRP]
+        └── KeWaitForSingleObject
+            └── KiSwapThread
+                └── Thread T1 Waiting [concept / à vérifier : si attente non satisfaite]
+IRQ matériel
+└── KiInterruptDispatch [concept / à vérifier : via IDT]
+    └── ISR du pilote [indirect]
+        └── KeInsertQueueDpc [concept / à vérifier]
+            └── KiRequestSoftwareInterrupt
+                └── KiRetireDpcList [asynchrone]
+                    └── Routine DPC [indirect]
+                        └── IofCompleteRequest [concept / à vérifier]
+                            └── pIofCompleteRequest [indirect]
+                                └── IopfCompleteRequest [indirect]
+                                    ├── KeSetEvent
+                                    │   ├── KiWaitTestWithoutSideEffects
+                                    │   │   └── KiUnwaitThread
+                                    │   │       └── KiReadyThread
+                                    │   │           └── KiInsertDeferredReadyList
+                                    │   │               └── KiProcessDeferredReadyList [asynchrone]
+                                    │   │                   └── KiDeferredReadyThread
+                                    │   │                       └── Thread T1 Ready [concept / à vérifier]
+                                    │   │                           └── Thread T1 Running [concept / à vérifier : si sélectionné]
+                                    │   │                               └── Retour de NtReadFile [concept / à vérifier : après traitement final]
+                                    │   └── KiWaitTestSynchronizationObject
+                                    │       └── KiUnwaitThread (voir ailleurs)
+                                    └── KeInsertQueueApc
+                                        └── IopCompleteRequest [asynchrone : APC selon le chemin]
+```
+
+```dot
+digraph 14_transversal {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.3, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "T1 : appel NtReadFile" [fillcolor="#DBEAFE", penwidth=2];
+  "IRQ matériel" [fillcolor="#DBEAFE", penwidth=2];
+  "T1 : appel NtReadFile" -> "NtReadFile" [style=dotted, color="#64748B", label="concept / à vérifier"];
+  "NtReadFile" -> "IopSynchronousServiceTail";
+  "IopSynchronousServiceTail" -> "IoCallDriver";
+  "IoCallDriver" -> "IofCallDriver";
+  "IofCallDriver" -> "IopfCallDriver";
+  "IopfCallDriver" -> "Dispatch du pilote" [style=dashed, color="#2563EB", label="indirect : IRP"];
+  "IopSynchronousServiceTail" -> "KeWaitForSingleObject";
+  "KeWaitForSingleObject" -> "KiSwapThread";
+  "KiSwapThread" -> "Thread T1 Waiting" [style=dotted, color="#64748B", label="concept / à vérifier : si attente non satisfaite"];
+  "IRQ matériel" -> "KiInterruptDispatch" [style=dotted, color="#64748B", label="concept / à vérifier : via IDT"];
+  "KiInterruptDispatch" -> "ISR du pilote" [style=dashed, color="#2563EB", label="indirect"];
+  "ISR du pilote" -> "KeInsertQueueDpc" [style=dotted, color="#64748B", label="concept / à vérifier"];
+  "KeInsertQueueDpc" -> "KiRequestSoftwareInterrupt";
+  "KiRequestSoftwareInterrupt" -> "KiRetireDpcList" [style=dashed, color="#B45309", label="asynchrone"];
+  "KiRetireDpcList" -> "Routine DPC" [style=dashed, color="#2563EB", label="indirect"];
+  "Routine DPC" -> "IofCompleteRequest" [style=dotted, color="#64748B", label="concept / à vérifier"];
+  "IofCompleteRequest" -> "pIofCompleteRequest" [style=dashed, color="#2563EB", label="indirect"];
+  "pIofCompleteRequest" -> "IopfCompleteRequest" [style=dashed, color="#2563EB", label="indirect"];
+  "IopfCompleteRequest" -> "KeSetEvent";
+  "IopfCompleteRequest" -> "KeInsertQueueApc";
+  "KeInsertQueueApc" -> "IopCompleteRequest" [style=dashed, color="#B45309", label="asynchrone : APC selon le chemin"];
+  "KeSetEvent" -> "KiWaitTestWithoutSideEffects";
+  "KeSetEvent" -> "KiWaitTestSynchronizationObject";
+  "KiWaitTestWithoutSideEffects" -> "KiUnwaitThread";
+  "KiWaitTestSynchronizationObject" -> "KiUnwaitThread";
+  "KiUnwaitThread" -> "KiReadyThread";
+  "KiReadyThread" -> "KiInsertDeferredReadyList";
+  "KiInsertDeferredReadyList" -> "KiProcessDeferredReadyList" [style=dashed, color="#B45309", label="asynchrone"];
+  "KiProcessDeferredReadyList" -> "KiDeferredReadyThread";
+  "KiDeferredReadyThread" -> "Thread T1 Ready" [style=dotted, color="#64748B", label="concept / à vérifier"];
+  "Thread T1 Ready" -> "Thread T1 Running" [style=dotted, color="#64748B", label="concept / à vérifier : si sélectionné"];
+  "Thread T1 Running" -> "Retour de NtReadFile" [style=dotted, color="#64748B", label="concept / à vérifier : après traitement final"];
+}
+```
+
+### Différencier les mécanismes événementiels
+
+| Mécanisme | Déclencheur | Contexte | Conséquence |
+|---|---|---|---|
+| KEVENT | KeSetEvent | IRQL permis par l'API | État signalé, satisfaction des waits |
+| Mutex/mutant | KeReleaseMutant | Propriétaire / contexte valide | Ressource potentiellement acquise par un waiter |
+| ISR | IRQ | DIRQL | Traitement matériel court |
+| DPC | KeInsertQueueDpc / timer | DISPATCH_LEVEL ordinaire | Travail différé, pas de wait bloquant |
+| APC | KeInsertQueueApc | Contexte d'un thread, selon type d'APC | Travail en contexte thread ; APC utilisateur si conditions réunies |
+| Worker | ExQueueWorkItem | Thread système, PASSIVE_LEVEL | Travail pouvant nécessiter une attente |
+| Timer | Échéance | Dispatcher / DPC selon usage | Signal d'objet timer, éventuellement callback |
+| IRP completion | Pilote / I/O Manager | Selon chemin, jusqu'à DISPATCH_LEVEL pour IoCompleteRequest | Remontée callbacks, résultat, notification |
+| Syscall | Instruction volontaire | Entrée noyau du thread | Exécution du service demandé |
+| Page fault | Accès mémoire | Exception CPU | Résolution de page ou exception |
+
+Les valeurs d'IRQL et contraintes exactes doivent être vérifiées pour chaque routine. Un event manual-reset conserve l'état ; un auto-reset consomme la notification sur une attente satisfaite ; un sémaphore peut compter des unités. Pour plusieurs producteurs et un consommateur, protéger la condition ou la file de travail en plus du signal, et retester la condition après réveil.
+
+<a id="15-outils"></a>
+
+## 15. Générer les SVG et approfondir
+
+Les 14 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import re
+import subprocess
+
+source = Path("WINDOWS_NT_ARCHITECTURE.md").read_text(encoding="utf-8")
+out = Path("graphviz")
+out.mkdir(exist_ok=True)
+for block in re.findall(r"```dot\n(.*?)\n```", source, re.S):
+    name = re.search(r"^digraph\s+(\w+)", block).group(1)
+    dot = out / (name + ".dot")
+    svg = out / (name + ".svg")
+    dot.write_text(block + "\n", encoding="utf-8")
+    subprocess.run(["dot", "-Tsvg", str(dot), "-o", str(svg)], check=True)
+    print(svg)
+PY
+```
+
+Sous Windows, on peut enregistrer le contenu Python dans un fichier et utiliser `py script.py` dans PowerShell. Les fichiers graphiques générés ne sont pas ajoutés au dépôt par cette documentation.
+
+### Navigation et extraction d'appels
+
+```bash
+cd WRK-v1.2/base/ntos
+rg -n '^(NtSetEvent|KeSetEvent|KiUnwaitThread|KiReadyThread|KiDeferredReadyThread)\s*\(' .
+rg -n 'KiWaitTestWithoutSideEffects|KiWaitTestSynchronizationObject' ke
+rg -n 'KiSystemCall64|KiPageFault|KiInterruptDispatch' ke/amd64
+rg -n 'IopfCallDriver|IopfCompleteRequest|IopCompleteRequest' .
+rg -n 'SignalState|WaitListHead|WaitBlockList|DeferredReadyList' ke inc
+```
+
+Utiliser ripgrep (`rg`), Universal Ctags, cscope ou un indexeur C pour naviguer. Pour un graphe exhaustif, préparer une base de compilation correspondant à l'architecture et aux macros du build historique ; utiliser ensuite un analyseur C (par exemple Clang, CodeQL ou Doxygen/Graphviz selon les contraintes du vieux code). Un index textuel n'est pas un graphe d'appels fiable : macros, inline, pointeurs, callbacks et assembleur nécessitent résolution ou annotation manuelle. Les modules externes restent des feuilles. Éviter de mélanger les branches x86 et amd64 dans un graphe de configuration unique.
+
+### Programme de lecture conseillé
+
+| Étape | Lecture | Question de contrôle |
+|---|---|---|
+| 1 | Object Manager + événements | Comment un HANDLE devient-il un objet et comment le protéger ? |
+| 2 | Wait + scheduler + mutex | Comment un thread se bloque-t-il et reprend-il ? |
+| 3 | Syscall + sécurité | Comment une demande utilisateur est-elle autorisée ? |
+| 4 | Memory Manager | Où une réservation devient-elle une page physique ? |
+| 5 | Interruptions + I/O | Comment une requête asynchrone est-elle terminée ? |
+| 6 | Cache Manager | Quel lien entre page fault, lecture de fichier et flush ? |
+| 7 | Drivers et modèles | Comment les callbacks et la pile relient noyau et périphérique ? |
+| 8 | Boot | Dans quel ordre les dépendances précédentes deviennent-elles disponibles ? |
+
+### Références externes (compléments, pas preuves du code WRK)
+
+- [Microsoft Learn — Overview of Windows components](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/overview-of-windows-components)
+- [Microsoft Learn — Introduction to kernel dispatcher objects](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/introduction-to-kernel-dispatcher-objects)
+- [Microsoft Learn — IRPs](https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/i-o-request-packets)
+- [Microsoft Learn — Windows Driver Frameworks](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/)
+- [Graphviz — langage DOT](https://graphviz.org/doc/info/lang.html)
+
+Pour les détails historiques, privilégier aussi *Microsoft Windows Internals*, 4e édition (Russinovich et Solomon), cité dans le README. Les documents actuels peuvent décrire des versions postérieures au WRK.
+
+**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 14 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.
