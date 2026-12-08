@@ -53,6 +53,8 @@ nav:
       - HAL - Hardware Abstraction Layer: chapters/16-hal.md
       - Memory Manager: chapters/03-memory.md
       - Scheduler: chapters/04-scheduler.md
+      - SMP - multiprocesseur: chapters/19-smp.md
+      - Memory Map - physique et virtuel: chapters/20-memory-map.md
       - Syscall: chapters/05-syscall.md
       - Security Manager: chapters/06-security.md
   - Pilotes et entrées-sorties:
@@ -67,4 +69,5 @@ nav:
   - Événements:
       - Event Management: chapters/13-events.md
       - "Scénario : IRQ, I/O et réveil": chapters/14-transversal.md
+  - Mais si Gaspard ?: chapters/21-mais-si-gaspard.md
   - Outils et parcours de lecture: chapters/15-outils.md

@@ -55,8 +55,11 @@ Utilisateur → ntdll → entrée syscall (Ki, assembleur) → service Nt → ge
 14. [HAL — Hardware Abstraction Layer](#16-hal)
 15. [Réseau — Winsock, AFD, TCP/IP, NDIS et I/O asynchrones](#17-network)
 16. [Stockage — disques, partitions, volumes et I/O](#18-storage)
-17. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
-18. [Générer les SVG et approfondir](#15-outils)
+17. [SMP — Symmetric Multiprocessing](#19-smp)
+18. [Memory Map — physique, virtuel et MMIO](#20-memory-map)
+19. [Mais si Gaspard ? — Atelier NT-like](#21-mais-si-gaspard)
+20. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
+21. [Générer les SVG et approfondir](#15-outils)
 
 <a id="01-object-manager"></a>
 
@@ -2083,9 +2086,665 @@ rg -n 'CcFlushCache|MmFlushSection|MiModifiedPageWriter|MiWriteComplete' cache m
 
 ---
 
+<a id="19-smp"></a>
+
+## SMP — Symmetric Multiprocessing : processeurs, IPI et cohérence
+
+**Problème technique.** Comment faire tourner plusieurs threads simultanément sur des CPU partageant la mémoire sans corrompre les structures noyau ni utiliser des traductions mémoire obsolètes ?
+
+SMP donne à plusieurs processeurs logiques la capacité d'exécuter le noyau. SMT partage les ressources d'un cœur physique ; NUMA introduit des coûts d'accès mémoire différents selon le nœud. NT 5.2 utilise des masques KAFFINITY de largeur dépendant de l'architecture, sans les processor groups modernes. Chaque CPU possède KPCR/KPRCB, son thread courant et idle, ses informations de planification. Une élévation d'IRQL limite certaines interruptions locales mais ne protège pas contre un autre CPU.
+
+**Sources :** [ke/amd64/allproc.c](WRK-v1.2/base/ntos/ke/amd64/allproc.c) · [ke/amd64/initkr.c](WRK-v1.2/base/ntos/ke/amd64/initkr.c) · [ke/amd64/ipi.c](WRK-v1.2/base/ntos/ke/amd64/ipi.c) · [ke/amd64/intipi.asm](WRK-v1.2/base/ntos/ke/amd64/intipi.asm) · [ke/amd64/flushtb.c](WRK-v1.2/base/ntos/ke/amd64/flushtb.c) · [ke/xipi.c](WRK-v1.2/base/ntos/ke/xipi.c) · [ke/thredsup.c](WRK-v1.2/base/ntos/ke/thredsup.c) · [ke/amd64/ctxswap.asm](WRK-v1.2/base/ntos/ke/amd64/ctxswap.asm) · [ke/amd64/spinlock.c](WRK-v1.2/base/ntos/ke/amd64/spinlock.c) · [ke/ki.h](WRK-v1.2/base/ntos/ke/ki.h) · [inc/hal.h](WRK-v1.2/base/ntos/inc/hal.h) · [init/initos.c](WRK-v1.2/base/ntos/init/initos.c).
+
+**Structures :** KPCR, KPRCB, KTHREAD, KPROCESS, KAFFINITY, KPROCESSOR_STATE, KSPIN_LOCK, KIPI_CONTEXT.
+
+### 1. Démarrage et scheduler multiprocesseur
+
+KeStartAllProcessors prépare notamment mémoire, descripteurs et piles des CPU secondaires, puis sollicite la HAL. Le détail matériel est externe au WRK. KiInitializeKernel initialise le contexte propre à chaque CPU. KiDeferredReadyThread prend en compte priorité, affinité et disponibilité des processeurs ; le thread Ready n'est pas forcément immédiatement Running. Le code acquiert les protections PRCB nécessaires et peut demander un dispatch distant.
+
+```text
+Phase1InitializationDiscard
+└── KeStartAllProcessors
+    ├── HalIsHyperThreadingEnabled
+    ├── KiQueryProcessorNode
+    ├── MmAllocateIndependentPages
+    ├── KiCopyDescriptorMemory
+    ├── KiSetDescriptorBase
+    ├── MmCreateKernelStack
+    └── HalStartNextProcessor [HAL externe]
+CPU secondaire [transition matérielle]
+└── KiInitializeKernel
+    ├── KiSetCpuVendor
+    ├── KiSetProcessorType
+    ├── PoInitializePrcb
+    └── KeInitializeThread
+
+KiUnwaitThread
+└── KiReadyThread
+    └── KiInsertDeferredReadyList
+        └── KiProcessDeferredReadyList [différé]
+            └── KiDeferredReadyThread
+                ├── KiAcquireThreadLock
+                ├── KiComputeNewPriority
+                ├── KeFindFirstSetLeftAffinity
+                ├── KiAcquireTwoPrcbLocks
+                ├── KiSendSoftwareInterrupt [distant]
+                ├── KiReleaseTwoPrcbLocks
+                └── KiRequestDispatchInterrupt [autre branche]
+KiSwapThread
+├── KiProcessDeferredReadyList
+├── KiAcquirePrcbLock
+├── KiSelectReadyThread
+├── KiFindReadyThread
+└── KiSwapContext [ASM]
+```
+
+```dot
+digraph nt_19_smp_scheduler {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "Phase1InitializationDiscard" -> "KeStartAllProcessors";
+  "KeStartAllProcessors" -> "MmAllocateIndependentPages";
+  "KeStartAllProcessors" -> "MmCreateKernelStack";
+  "KeStartAllProcessors" -> "HalStartNextProcessor";
+  "HalStartNextProcessor" -> "CPU secondaire" [style=dotted, color="#64748B", label="HAL externe"];
+  "CPU secondaire" -> "KiInitializeKernel" [style=dotted, color="#64748B", label="entrée CPU"];
+  "KiInitializeKernel" -> "PoInitializePrcb";
+  "KiInitializeKernel" -> "KeInitializeThread";
+  "KiUnwaitThread" -> "KiReadyThread";
+  "KiReadyThread" -> "KiInsertDeferredReadyList";
+  "KiInsertDeferredReadyList" -> "KiProcessDeferredReadyList" [style=dashed, color="#B45309"];
+  "KiProcessDeferredReadyList" -> "KiDeferredReadyThread";
+  "KiDeferredReadyThread" -> "KiComputeNewPriority";
+  "KiDeferredReadyThread" -> "KiAcquireTwoPrcbLocks";
+  "KiDeferredReadyThread" -> "KiSendSoftwareInterrupt";
+  "KiDeferredReadyThread" -> "KiRequestDispatchInterrupt";
+  "KiSendSoftwareInterrupt" -> "CPU distant" [style=dashed, color="#B45309", label="dispatch demandé"];
+  "KiSwapThread" -> "KiSelectReadyThread";
+  "KiSwapThread" -> "KiFindReadyThread";
+  "KiSwapThread" -> "KiSwapContext" [color="#7C3AED"];
+}
+```
+
+
+### 2. IPI : message entre processeurs
+
+Une IPI est une interruption adressée à un ou plusieurs CPU, pas un KEVENT. Dans amd64/ipi.c, KiIpiSendRequest prépare les requêtes des CPU cibles, utilise notamment InterlockedExchangeAdd64 et appelle HalRequestIpi si TargetSet est non nul. KiIpiInterrupt (ASM) appelle KiIpiProcessRequests, qui traite les types de requête et peut invoquer RequestPacket->WorkerRoutine. KeIpiGenericCall coordonne un rendez-vous entre CPU à haut IRQL ; son callback ne doit ni bloquer ni accéder à du code paginable. Ce n'est pas un pool de workers.
+
+```text
+KeIpiGenericCall
+├── KeAcquireSpinLockAtDpcLevel
+├── KiIpiSendPacket
+│   └── KiIpiSendRequest
+│       ├── KeYieldProcessor
+│       ├── InterlockedExchangeAdd64
+│       └── HalRequestIpi
+├── callback local [indirect]
+├── KiIpiStallOnPacketTargets
+└── KeReleaseSpinLockFromDpcLevel
+CPU cible
+└── KiIpiInterrupt [ASM]
+    └── KiIpiProcessRequests
+        ├── KiFlushSingleTb
+        ├── KiFlushProcessTb
+        └── RequestPacket->WorkerRoutine [indirect]
+            └── KiIpiGenericCallTarget [cas générique]
+                ├── InterlockedDecrement
+                └── KiIpiSignalPacketDone
+                    └── InterlockedXor64
+```
+
+```dot
+digraph nt_19_smp_ipi {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "KeIpiGenericCall" -> "KiIpiSendPacket";
+  "KiIpiSendPacket" -> "KiIpiSendRequest";
+  "KiIpiSendRequest" -> "InterlockedExchangeAdd64";
+  "KiIpiSendRequest" -> "HalRequestIpi";
+  "HalRequestIpi" -> "KiIpiInterrupt" [style=dashed, color="#B45309", label="CPU cible via matériel"];
+  "KiIpiInterrupt" -> "KiIpiProcessRequests" [color="#7C3AED"];
+  "KiIpiProcessRequests" -> "KiFlushSingleTb";
+  "KiIpiProcessRequests" -> "KiFlushProcessTb";
+  "KiIpiProcessRequests" -> "RequestPacket->WorkerRoutine" [style=dashed, color="#2563EB"];
+  "RequestPacket->WorkerRoutine" -> "KiIpiGenericCallTarget" [style=dashed, color="#2563EB", label="cas générique"];
+  "KiIpiGenericCallTarget" -> "InterlockedDecrement";
+  "KiIpiGenericCallTarget" -> "KiIpiSignalPacketDone";
+  "KiIpiSignalPacketDone" -> "InterlockedXor64";
+  "KeIpiGenericCall" -> "KiIpiStallOnPacketTargets";
+  "KiIpiSignalPacketDone" -> "KiIpiStallOnPacketTargets" [style=dotted, color="#64748B", label="fin observée"];
+}
+```
+
+
+### 3. TLB shootdown et cohérence
+
+Modifier une PTE en mémoire ne suffit pas à invalider une traduction cachée sur un autre CPU. La cohérence des caches de données n'est pas celle des TLB. Les fonctions de flushtb.c demandent selon le cas des invalidations distantes, effectuent le flush local et attendent une barrière avant la réutilisation sûre selon leur contrat. Les CPU visés dépendent du type de traduction ; pas nécessairement tous.
+
+```text
+KeFlushSingleTb / KeFlushMultipleTb
+├── KeRaiseIrqlToSynchLevel
+├── KeGetCurrentPrcb
+├── KiIpiSendRequest
+│   └── HalRequestIpi
+├── KiFlushSingleTb [local]
+├── KiIpiWaitForRequestBarrier
+└── KeLowerIrql
+KeFlushProcessTb
+├── KiIpiSendRequest
+├── KiFlushProcessTb
+└── KiIpiWaitForRequestBarrier
+CPU cible
+└── KiIpiInterrupt
+    └── KiIpiProcessRequests
+        ├── KiFlushSingleTb
+        ├── KiFlushProcessTb
+        └── InterlockedExchangeAdd64
+```
+
+```dot
+digraph nt_19_smp_tlb {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "Modification PTE" -> "KeFlushSingleTb" [style=dotted, color="#64748B", label="besoin d'invalidation"];
+  "KeFlushSingleTb" -> "KiIpiSendRequest";
+  "KeFlushMultipleTb" -> "KiIpiSendRequest";
+  "KeFlushProcessTb" -> "KiIpiSendRequest";
+  "KeFlushSingleTb" -> "KiFlushSingleTb (local)";
+  "KeFlushProcessTb" -> "KiFlushProcessTb (local)";
+  "KiIpiSendRequest" -> "HalRequestIpi";
+  "HalRequestIpi" -> "KiIpiInterrupt" [style=dashed, color="#B45309"];
+  "KiIpiInterrupt" -> "KiIpiProcessRequests" [color="#7C3AED"];
+  "KiIpiProcessRequests" -> "KiFlushSingleTb (distant)";
+  "KiIpiProcessRequests" -> "KiFlushProcessTb (distant)";
+  "KiIpiProcessRequests" -> "InterlockedExchangeAdd64";
+  "KeFlushSingleTb" -> "KiIpiWaitForRequestBarrier";
+  "KeFlushMultipleTb" -> "KiIpiWaitForRequestBarrier";
+  "KeFlushProcessTb" -> "KiIpiWaitForRequestBarrier";
+  "KiIpiProcessRequests" -> "KiIpiWaitForRequestBarrier" [style=dotted, color="#64748B", label="acquittement"];
+  "KiIpiWaitForRequestBarrier" -> "Réutilisation sûre selon contrat" [style=dotted, color="#64748B"];
+}
+```
+
+
+### 4. Invariants et exercices
+
+- Spin lock : section courte, ordre global des verrous, pas d'attente bloquante. IRQL et exclusion inter-CPU sont deux concepts distincts.
+- Interlocked* rend une opération atomique, pas tout un invariant à plusieurs champs. Respecter les barrières mémoire ; volatile ne remplace pas un verrou.
+- Utiliser des structures par CPU si pertinent ; traiter migration, agrégation, localité NUMA et false sharing.
+- Une ISR et des DPC sur différents CPU peuvent interagir avec des threads. Protéger les files, posséder la complétion d'un IRP une seule fois.
+- Dans allproc.c, repérer la préparation du contexte secondaire ; dans thredsup.c, les masques d'affinité et les verrous PRCB.
+- Dans ipi.c et intipi.asm, suivre la publication, la réception et l'acquittement d'une demande. Dans flushtb.c, comparer les trois fonctions de flush.
+- En VM isolée 1, 2 et 4 vCPU, tester des compteurs concurrents et une file producteur/consommateur, vérifier les invariants et les erreurs. Aucun benchmark ni test dynamique n'a été effectué.
+
+```bash
+cd WRK-v1.2/base/ntos
+rg -n 'KeStartAllProcessors|HalStartNextProcessor|KiInitializeKernel' ke init
+rg -n 'KiIpiSendRequest|KiIpiProcessRequests|KeIpiGenericCall' ke
+rg -n 'KeFlushSingleTb|KeFlushMultipleTb|KiIpiWaitForRequestBarrier' ke
+rg -n 'KiDeferredReadyThread|KiAcquireTwoPrcbLocks|KiSendSoftwareInterrupt' ke
+```
+
+
+---
+
+<a id="20-memory-map"></a>
+
+## Memory Map — carte mémoire de la machine et espace d'adresses WRK
+
+**Problème technique.** Comment le noyau découvre-t-il la RAM utilisable, évite-t-il les zones réservées et MMIO, puis construit-il ses espaces virtuels et les traductions que le processeur utilise ?
+
+### 1. Trois cartes différentes
+
+| Carte | Adresse | Propriétaire / usage |
+|---|---|---|
+| Physique système | Adresse physique CPU | RAM, trous, firmware, MMIO des périphériques |
+| Virtuelle | Adresse du processus ou noyau | Images, piles, heaps, VAD, pools, cache, mappings |
+| Bus / DMA | Adresse logique du périphérique | Traduction par plateforme/adaptateur, pas nécessairement identique à l'adresse physique CPU |
+
+La RAM installée n'est pas forcément la RAM utilisable : le firmware et les périphériques réservent des plages. Au démarrage, le chargeur historique fournit au noyau LOADER_PARAMETER_BLOCK et MemoryDescriptorListHead. Les structures décrivent des plages de pages avec BasePage, PageCount et type mémoire ; le firmware/chargeur et leurs algorithmes de découverte ne sont pas inclus dans le WRK. Ne pas traiter une adresse physique quelconque comme de la RAM. Sur PC, les régions basses historiques, ROM et fenêtres PCI sont des exemples ; leurs bornes réelles dépendent du matériel et du firmware.
+
+**Exemple pédagogique de carte physique (pas la carte réelle de ta machine) :**
+
+| Plage physique | Usage possible |
+|---|---|
+| 0x00000000 – 0x0009FFFF | RAM basse, avec réservations possibles |
+| 0x000A0000 – 0x000FFFFF | Zones historiques VGA/ROM/firmware, selon machine |
+| À partir de 0x00100000 | RAM disponible et réservations selon descripteurs |
+| Sous 4 Gio, plages variables | Fenêtres PCI MMIO et autres réservations |
+| Au-dessus de 4 Gio | RAM remappée et/ou MMIO selon plateforme |
+
+Les bornes sont illustratives, non universelles. Une machine de 8 Gio peut avoir de la RAM située au-dessus de l'adresse physique 8 Gio en raison des trous de décodage. La limite physique dépend du processeur et de la configuration.
+
+### 2. Cartes virtuelles historiques x86 et amd64
+
+Les deux tableaux suivants sont basés sur les commentaires des headers réellement présents dans le WRK : [mm/i386/mi386.h](WRK-v1.2/base/ntos/mm/i386/mi386.h) et [mm/amd64/miamd.h](WRK-v1.2/base/ntos/mm/amd64/miamd.h). Ils décrivent des layouts historiques, pas ceux de Windows 11 ; les tailles et frontières dynamiques peuvent varier, notamment /3GB, PAE et paramètres de boot sur x86. Une réservation virtuelle ne signifie pas que toute la région consomme de la RAM.
+
+| x86 standard (extraits du layout) | Région |
+|---|---|
+| 0x00000000 – sous 0x80000000 | Espace utilisateur, zones interdites incluses |
+| 0x80000000 | Début usuel noyau ; images chargées au boot |
+| 0xC0000000 | Mapping des tables de pages (layout non-PAE illustré) |
+| 0xC0400000 | Hyperspace |
+| 0xC0C00000 | Structures de cache |
+| 0xC1000000 | Cache système |
+| 0xE1000000 | Début zone paged system dans le commentaire |
+| 0xFFBE0000 | Zone crash dump |
+| 0xFFC00000 | Réservation HAL de fin d'espace dans le commentaire |
+
+| amd64 WRK (extraits du layout) | Région |
+|---|---|
+| 0x0000000000000000 | Début espace utilisateur (8 Tio historiques moins réservations) |
+| 0x000007FFFFFEFFFF | MM_HIGHEST_USER_ADDRESS |
+| 0x000007FFFFFF0000 | MM_USER_PROBE_ADDRESS / zone interdite 64 Kio |
+| 0xFFFF080000000000 | MM_SYSTEM_RANGE_START |
+| 0xFFFFF68000000000 | PTE_BASE, mapping des tables à quatre niveaux |
+| 0xFFFFF70000000000 | Hyperspace |
+| 0xFFFFF78000000000 | Shared system page |
+| 0xFFFFF80000000000 | MM_KSEG0_BASE, mappings loader |
+| 0xFFFFF90000000000 | Session space |
+| 0xFFFFF98000000000 | Cache système |
+| 0xFFFFFA8000000000 | Paged pool |
+| 0xFFFFFAA000000000 | System PTE pool |
+| 0xFFFFFAC000000000 | Nonpaged pool |
+| 0xFFFFFFFF80000000 | Zone HAL réservée selon le commentaire |
+
+Les adresses sont virtuelles. Le trou entre les parties basse et haute n'est pas un espace RAM continu. Le matériel amd64 historique utilise des adresses canoniques sur 48 bits ; le WRK ne rend pas toute la plage canonique accessible aux processus. x86 non-PAE utilise deux niveaux ; PAE utilise trois niveaux et des entrées adaptées. Les allocations réellement utilisées, le pool, les images et les mappings sont à observer sur le système démarré.
+
+### 3. Initialiser la carte physique et virtuelle
+
+**Sources :** [init/initos.c](WRK-v1.2/base/ntos/init/initos.c) · [mm/mminit.c](WRK-v1.2/base/ntos/mm/mminit.c) · [mm/amd64/initamd.c](WRK-v1.2/base/ntos/mm/amd64/initamd.c) · [mm/i386/init386.c](WRK-v1.2/base/ntos/mm/i386/init386.c) · [mm/amd64/miamd.h](WRK-v1.2/base/ntos/mm/amd64/miamd.h) · [mm/i386/mi386.h](WRK-v1.2/base/ntos/mm/i386/mi386.h) · [mm/iosup.c](WRK-v1.2/base/ntos/mm/iosup.c) · [mm/sysptes.c](WRK-v1.2/base/ntos/mm/sysptes.c) · [mm/mmfault.c](WRK-v1.2/base/ntos/mm/mmfault.c) · [mm/pagfault.c](WRK-v1.2/base/ntos/mm/pagfault.c) · [mm/amd64/flushtb.c](WRK-v1.2/base/ntos/mm/amd64/flushtb.c) · [inc/mm.h](WRK-v1.2/base/ntos/inc/mm.h).
+
+Dans mminit.c, MmInitSystem initialise le MM par phases. Dans le chemin observé, MiInitMachineDependent(LoaderBlock) précède l'affectation de MmPhysicalMemoryBlock par MmInitializeMemoryLimits. Le commentaire de MiInitMachineDependent dans initamd.c précise la construction des tables, le mapping code/données/piles/traps, l'initialisation PFN et des listes libres. Les descripteurs empruntés pendant cette initialisation doivent être restaurés avant le calcul des runs physiques. PHYSICAL_MEMORY_DESCRIPTOR décrit des runs physiques gérés ; ce n'est pas une carte exhaustive des MMIO de la plateforme.
+
+```text
+ExpInitializeExecutive
+└── MmInitSystem
+    ├── MiInitializeIoTrackers
+    ├── MiInitializeCacheOverrides
+    ├── MiInitMachineDependent [initamd.c ou init386.c]
+    │   └── Construction des tables et initialisation PFN [effets]
+    ├── MmInitializeMemoryLimits
+    │   └── MmPhysicalMemoryBlock [résultat, runs RAM]
+    └── MiReportPhysicalMemory [selon architecture]
+```
+
+```dot
+digraph nt_20_memorymap_boot {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "Firmware / chargeur (externe)" -> "LOADER_PARAMETER_BLOCK" [style=dotted, color="#64748B"];
+  "LOADER_PARAMETER_BLOCK" -> "MemoryDescriptorListHead" [style=dotted, color="#64748B", label="BasePage / PageCount / type"];
+  "ExpInitializeExecutive" -> "MmInitSystem";
+  "MmInitSystem" -> "MiInitializeIoTrackers";
+  "MmInitSystem" -> "MiInitializeCacheOverrides";
+  "MmInitSystem" -> "MiInitMachineDependent";
+  "MemoryDescriptorListHead" -> "MiInitMachineDependent" [style=dotted, color="#64748B", label="données"];
+  "MiInitMachineDependent" -> "Tables de pages" [style=dotted, color="#64748B"];
+  "MiInitMachineDependent" -> "Base PFN / listes libres" [style=dotted, color="#64748B"];
+  "MmInitSystem" -> "MmInitializeMemoryLimits";
+  "MemoryDescriptorListHead" -> "MmInitializeMemoryLimits" [style=dotted, color="#64748B", label="données"];
+  "MmInitializeMemoryLimits" -> "MmPhysicalMemoryBlock" [style=dotted, color="#64748B", label="runs physiques"];
+  "MmInitSystem" -> "MiReportPhysicalMemory";
+}
+```
+
+
+### 4. Traduire une adresse virtuelle en adresse physique
+
+Pour une page 4 Kio amd64, décomposer VA en indices PXE (bits 47–39), PPE (38–30), PDE (29–21), PTE (20–12) et offset (11–0). Les niveaux correspondent à PML4, PDPT, PD et PT. CR3 sélectionne la racine ; les entrées portent adresse de page suivante et protections. Une grande page peut terminer le parcours plus haut. Une PTE présente pointe vers un PFN physique ; exemple fictif PFN 0x12345 et offset 0xABC donnent PA 0x12345ABC. Une PTE non présente peut contenir un état logiciel, pas une traduction valide. Un TLB évite certains parcours. Un défaut de page passe par KiPageFault → MmAccessFault ; les fonctions Mi* déterminent la résolution.
+
+```dot
+digraph nt_20_memorymap_translation {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "VA canonique" -> "TLB" [style=dotted, color="#64748B", label="recherche"];
+  "TLB" -> "PA + offset" [style=dotted, color="#64748B", label="hit"];
+  "TLB" -> "CR3 / PXE" [style=dotted, color="#64748B", label="miss"];
+  "CR3 / PXE" -> "PPE" [style=dotted, color="#64748B"];
+  "PPE" -> "PDE" [style=dotted, color="#64748B"];
+  "PDE" -> "PTE" [style=dotted, color="#64748B"];
+  "PDE" -> "Grande page" [style=dotted, color="#64748B", label="si applicable"];
+  "PTE" -> "PFN physique" [style=dotted, color="#64748B", label="si présente"];
+  "PFN physique" -> "PA + offset" [style=dotted, color="#64748B"];
+  "PTE" -> "KiPageFault" [style=dotted, color="#64748B", label="absence / protection"];
+  "KiPageFault" -> "MmAccessFault" [color="#7C3AED"];
+  "MmAccessFault" -> "MiDispatchFault";
+  "MiDispatchFault" -> "MiResolveDemandZeroFault";
+  "MiDispatchFault" -> "IoPageRead";
+}
+```
+
+
+### 5. MMIO et périphérique PCI : relier la carte au projet Gaspard
+
+Un BAR PCI décrit une ressource mémoire ou I/O. Le pilote de bus et PnP affectent/traduisent les ressources ; le driver de fonction reçoit les plages traduites. MmMapIoSpace crée un mapping virtuel noyau vers une plage physique I/O appropriée ; il n'alloue pas de RAM à l'adresse du BAR. Choisir le type de cache selon le contrat du matériel (éviter les alias de cache incompatibles). Respecter longueur, alignement, contrôles et durée de vie. Utiliser les primitives READ_REGISTER_* / WRITE_REGISTER_* ; ne pas déréférencer directement une adresse physique. Ne jamais exposer une interface qui mappe une adresse physique arbitraire fournie par l'utilisateur.
+
+```text
+MmMapIoSpace
+├── MiMapWithLargePages [selon branche]
+├── MiReserveSystemPtes
+├── MiGetVirtualAddressMappedByPte
+├── MiInsertIoSpaceMap
+└── MiInsertPteTracker
+MmUnmapIoSpace
+├── MiRemovePteTracker
+├── MiGetPteAddress
+├── MiZeroMemoryPte
+├── MiRemoveIoSpaceMap
+├── MiReleaseSystemPtes
+└── MiUnmapLargePages [selon branche]
+```
+
+```dot
+digraph nt_20_memorymap_mmio {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "BAR PCI" -> "Ressource traduite PnP" [style=dotted, color="#64748B"];
+  "Ressource traduite PnP" -> "MmMapIoSpace" [style=dotted, color="#64748B", label="driver autorisé"];
+  "MmMapIoSpace" -> "MiMapWithLargePages";
+  "MmMapIoSpace" -> "MiReserveSystemPtes";
+  "MmMapIoSpace" -> "MiInsertIoSpaceMap";
+  "MmMapIoSpace" -> "MiGetVirtualAddressMappedByPte";
+  "MiGetVirtualAddressMappedByPte" -> "VA noyau MMIO" [style=dotted, color="#64748B"];
+  "VA noyau MMIO" -> "READ_REGISTER / WRITE_REGISTER" [style=dotted, color="#64748B"];
+  "READ_REGISTER / WRITE_REGISTER" -> "Registres du périphérique" [style=dotted, color="#64748B"];
+  "MmUnmapIoSpace" -> "MiZeroMemoryPte";
+  "MmUnmapIoSpace" -> "MiRemoveIoSpaceMap";
+  "MmUnmapIoSpace" -> "MiReleaseSystemPtes";
+}
+```
+
+
+### 6. Exercices : observer la vraie carte d'une VM
+
+- Lire les headers mi386.h et miamd.h puis relever les constantes et les commentaires. Comparer les layouts sans supposer que les zones virtuelles correspondent à une RAM contiguë.
+- Avec WinDbg et symboles de la version cible, essayer !vm, !pte adresse, !pfn numéro, !process ; examiner les runs de nt!MmPhysicalMemoryBlock et les structures LOADER_PARAMETER_BLOCK quand accessibles au démarrage. Les commandes et symboles disponibles varient selon le débogueur et la version.
+- Sous un Windows de test, consulter Informations système (msinfo32), Ressources matérielles → Mémoire ; comparer ressources PCI et quantité de RAM. Une carte mémoire exacte nécessite les données de la machine, que ce guide n'a pas collectées.
+- Dans iosup.c, suivre l'allocation des PTE système et le type de cache ; dans flushtb.c, les invalidations SMP lors des changements de mappings. Ne pas lire/écrire des plages MMIO arbitraires pour tester.
+- Comparer VAD (plages virtuelles), PTE (traduction), PFN (page physique) et MDL (description de pages pour I/O) : ces objets ne sont pas interchangeables.
+
+---
+
+<a id="21-mais-si-gaspard"></a>
+
+## Mais si Gaspard ? — Construire nos propres composants NT-like
+
+**Le défi :** et si on écrivait un périphérique PCI, un système de fichiers et un pilote disque pour comprendre NT en construisant ? Ce chapitre est un plan de conception, pas du code déjà ajouté. Les fonctions Gp* sont inventées pour nos futurs projets. Les graphes verts pointillés indiquent des appels ou relations **à implémenter**, les traits pleins des appels WRK vérifiés, les callbacks et transitions différées sont annotés.
+
+### 0. Préparer le laboratoire
+
+- Approche A : drivers WDM pour une VM NT 5.2 avec un DDK/WDK historique approprié ; étudier WRK comme référence. Le kit n'est pas un OS complet et n'inclut ni bus PCI, ni HAL complète, ni pilote port/disque.
+- Approche B : OS personnel NT-like. Réimplémenter progressivement objets, handles, IRP, dispatch, locks, scheduler et PnP simplifié. Une ABI compatible avec Windows n'est pas acquise.
+- VM isolée, snapshots, 1/2/4 vCPU, WinDbg et symboles correspondants, disque image de test séparé. Garder la VM historique hors Internet. Ne jamais tester le stockage expérimental sur un disque physique ou le disque de boot.
+- Ordre conseillé : faux device RAM → IOCTL → file asynchrone → disque RAM → FS lecture seule → PCI émulé → miniport → intégration. Les trois projets peuvent être développés indépendamment.
+
+### 1. Mais si Gaspard voulait ajouter un Device I/O PCI ?
+
+**Objectif :** un périphérique PCI virtuel simple, BAR MMIO, commande et interruption ; application de test qui communique via DeviceIoControl.
+
+1. Définir matériel fictif : Vendor/Device ID de laboratoire, BAR MMIO, registres ID/STATUS/COMMAND/IRQ_STATUS/IRQ_ACK, tailles, transitions, reset. Implémenter le modèle dans un émulateur comme QEMU ou choisir un device de test documenté. Le modèle matériel est un projet externe.
+2. DriverEntry initialise DRIVER_OBJECT, enregistre MajorFunction (CREATE/CLOSE/CLEANUP/DEVICE_CONTROL/PNP/POWER) et DriverExtension->AddDevice. GpPciAddDevice reçoit le PDO fourni par le bus, crée un FDO via IoCreateDevice et s'attache avec IoAttachDeviceToDeviceStack. Ne pas réécrire soi-même les BAR ou scanner arbitrairement le bus.
+3. Sur IRP_MN_START_DEVICE, respecter la propagation PnP et la réussite du driver inférieur. Lire CM_RESOURCE_LIST traduit : mémoire, port, interruption. Mapper le BAR mémoire avec MmMapIoSpace ; pour I/O port, employer les primitives adaptées.
+4. Enregistrer et activer une interface device PnP ; l'application énumère via SetupAPI et ouvre avec CreateFile. Définir IOCTL_GP_GET_ID, IOCTL_GP_SUBMIT et IOCTL_GP_GET_STATUS, commencer avec METHOD_BUFFERED ; valider accès, longueur, version et état. Pas d'adresse noyau arbitraire exposée.
+5. Implémenter GET_ID puis une commande avec READ_REGISTER_* / WRITE_REGISTER_* selon spécification. Tester erreurs, reset, timeout.
+6. Initialiser DPC et connecter interruption via IoConnectInterrupt, à partir des ressources traduites. GpPciIsr vérifie que l'IRQ appartient au device, acquitte suivant le contrat puis programme un DPC. GpPciDpc dépile les opérations terminées et complète les IRP. Pas d'attente bloquante à ISR/DPC.
+7. Publier les requêtes après IoMarkIrpPending dans une file cancel-safe (IO_CSQ si disponible dans le DDK cible), ownership unique et protection SMP. Timeout, annulation et retrait convergent vers une seule complétion.
+8. DMA plus tard : obtenir adaptateur DMA adapté, utiliser opérations DMA et adresses logiques, gérer map registers et scatter/gather si supportés. MDL n'est pas une adresse de bus. Libérer mappings après fin confirmée.
+9. Stop/remove : bloquer nouvelles requêtes, arrêter matériel, désactiver interface, synchroniser ISR/DPC, drainer les IRP, déconnecter interruption, unmap, détacher et supprimer le FDO selon PnP. Distinguer surprise removal et stop, employer remove locks.
+10. Tester ID, commande, concurrence sur 1/2/4 CPU, erreur, annulation, retrait et absence de double completion. Critère : aucun accès MMIO après retrait.
+
+| Structure future | Champs |
+|---|---|
+| GP_PCI_EXTENSION | FDO, lower device, PnP state, BAR/longueur, ISR/DPC, remove lock, file, spin lock |
+| GP_REQUEST | IRP, état, identifiant, résultat, délai, références |
+| GP_IOCTL_HEADER | version, taille, opcode |
+
+```text
+DriverEntry [futur]
+└── enregistre GpPciAddDevice et dispatch
+GpPciAddDevice
+├── IoCreateDevice
+├── IoAttachDeviceToDeviceStack
+└── IoRegisterDeviceInterface
+GpPciStartDevice
+├── GpPciParseResources
+├── MmMapIoSpace
+├── IoConnectInterrupt
+│   ├── KeInitializeInterrupt
+│   └── KeConnectInterrupt
+└── IoSetDeviceInterfaceState
+GpPciDeviceControl
+├── GpValidateRequest
+├── GpQueueRequest
+└── GpProgramRegisters
+GpPciIsr → KeInsertQueueDpc
+GpPciDpc
+├── GpClaimCompletedRequest
+└── IoCompleteRequest
+GpPciRemoveDevice
+├── GpDrainRequests
+├── IoDisconnectInterrupt
+├── MmUnmapIoSpace
+├── IoDetachDevice
+└── IoDeleteDevice
+```
+
+```dot
+digraph nt_21_lab_pci {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "DriverEntry (futur)" -> "GpPciAddDevice" [style=dotted, color="#059669", label="callback enregistré"];
+  "GpPciAddDevice" -> "IoCreateDevice" [style=dotted, color="#059669"];
+  "GpPciAddDevice" -> "IoAttachDeviceToDeviceStack" [style=dotted, color="#059669"];
+  "GpPciStartDevice" -> "MmMapIoSpace" [style=dotted, color="#059669"];
+  "GpPciStartDevice" -> "IoConnectInterrupt" [style=dotted, color="#059669"];
+  "IoConnectInterrupt" -> "KeInitializeInterrupt";
+  "IoConnectInterrupt" -> "KeConnectInterrupt";
+  "MmMapIoSpace" -> "MiReserveSystemPtes";
+  "GpPciDeviceControl" -> "GpValidateRequest" [style=dotted, color="#059669"];
+  "GpPciDeviceControl" -> "GpQueueRequest" [style=dotted, color="#059669"];
+  "GpPciDeviceControl" -> "GpProgramRegisters" [style=dotted, color="#059669"];
+  "GpProgramRegisters" -> "BAR MMIO" [style=dotted, color="#059669"];
+  "BAR MMIO" -> "GpPciIsr" [style=dashed, color="#B45309", label="IRQ"];
+  "GpPciIsr" -> "KeInsertQueueDpc" [style=dotted, color="#059669"];
+  "KeInsertQueueDpc" -> "GpPciDpc" [style=dashed, color="#B45309", label="callback"];
+  "GpPciDpc" -> "GpClaimCompletedRequest" [style=dotted, color="#059669"];
+  "GpPciDpc" -> "IoCompleteRequest" [style=dotted, color="#059669"];
+  "GpPciRemoveDevice" -> "IoDisconnectInterrupt" [style=dotted, color="#059669"];
+  "GpPciRemoveDevice" -> "MmUnmapIoSpace" [style=dotted, color="#059669"];
+}
+```
+
+
+**Sources WRK :** [io/iomgr/iosubs.c](WRK-v1.2/base/ntos/io/iomgr/iosubs.c) · [mm/iosup.c](WRK-v1.2/base/ntos/mm/iosup.c) · [ke/amd64/intobj.c](WRK-v1.2/base/ntos/ke/amd64/intobj.c) · [ke/dpcobj.c](WRK-v1.2/base/ntos/ke/dpcobj.c) · [ke/dpcsup.c](WRK-v1.2/base/ntos/ke/dpcsup.c) · [inc/hal.h](WRK-v1.2/base/ntos/inc/hal.h). IoConnectInterrupt, IoDisconnectInterrupt, MmMapIoSpace et IoAttachDeviceToDeviceStack sont visibles ; le pilote PCI et le bus sont externes.
+
+### 2. Mais si Gaspard voulait créer son propre File System ?
+
+**Objectif :** GaspardFS, petit FS sur volume de test. Lire avant d'écrire, sans cache au début.
+
+1. Définir format disque : superbloc (magic/version/bloc/bornes), bitmap d'allocation, table d'inodes ou enregistrements, répertoire racine, extents. Définir endianness, tailles, checksum éventuel et contrôles d'overflow. Ne pas écrire des structures C dépendant de padding.
+2. Écrire un mkfs.gpfs et un inspecteur user mode sur fichier image jetable. Générer deux fichiers connus, tester images tronquées, offsets hors limites, doublons et tailles invalides.
+3. Prototyper un FS en mémoire si utile : ouvrir, lire, lister, fermer. Distinguer CLEANUP (fin d'usage du handle) et CLOSE (fin de vie du FILE_OBJECT).
+4. Enregistrer le FSD : device de contrôle FILE_DEVICE_DISK_FILE_SYSTEM, IoRegisterFileSystem, dispatch FILE_SYSTEM_CONTROL/MOUNT_VOLUME, CREATE/CLEANUP/CLOSE/READ/QUERY_INFORMATION/DIRECTORY_CONTROL/QUERY_VOLUME_INFORMATION. Renvoyer un statut explicite pour fonctions non supportées.
+5. GpFsMountVolume lit le superbloc du device cible, valide magic/version et toutes les plages. STATUS_UNRECOGNIZED_VOLUME si format inconnu ; distinguer erreur de lecture. Créer device de volume, initialiser VCB et associer VPB selon protocole ; gérer références et rollback.
+6. Définir VCB (volume), FCB (état partagé d'un fichier), CCB (ouverture). FILE_OBJECT->FsContext/FsContext2 peuvent référencer FCB/CCB. GpFsCreate résout chemin, accès et partage ; GpFsRead traduit offset logique → extent → offset de volume, limite à EOF.
+7. I/O inférieure : IoBuildSynchronousFsdRequest + IoCallDriver + wait si pending en contexte autorisé. Vérifier IoStatus.Status/Information. Pas de récursion dans sa propre pile ; respecter alignement et buffers, gérer lecture partielle.
+8. Écriture ensuite : bitmap, allocation, croissance, directory entries, synchronisation, erreurs partielles. Concevoir ordre d'écriture et récupération avant persistance ; commencer avec écrivain unique.
+9. Cache et sections (avancé) : étudier FsRtl, CcInitializeCacheMap, CcCopyRead/Write, CcFlushCache, SECTION_OBJECT_POINTERS, callbacks de flush, paging I/O. Ne pas activer les mappings avant de maîtriser durée de vie et cohérence ; éviter deadlocks page fault/writeback.
+10. Démontage : empêcher nouveau travail, drainer les I/O, traiter fichiers/sections actifs, flush et libérer références. Ajouter fsck de laboratoire, injection de corruption et panne simulée. Tester uniquement une image jetable.
+
+| Structure future | Responsabilité |
+|---|---|
+| GP_SUPERBLOCK | Format, version, block size, régions |
+| GP_VCB | Device inférieur, VPB, superbloc, locks, état |
+| GP_FCB | Identité, extents, taille, références |
+| GP_CCB | Contexte d'ouverture et énumération |
+
+```text
+GpFsDriverEntry
+├── IoCreateDevice
+└── IoRegisterFileSystem
+GpFsFileSystemControl
+└── GpFsMountVolume
+    ├── GpReadSuperblock
+    │   └── GpReadBlocks
+    │       ├── IoBuildSynchronousFsdRequest
+    │       ├── IoCallDriver
+    │       └── KeWaitForSingleObject
+    ├── GpValidateSuperblock
+    ├── IoCreateDevice
+    └── GpInitializeVcb
+GpFsCreate
+├── GpLookupPath
+├── GpAcquireFcb
+└── GpCreateCcb
+GpFsRead
+├── GpValidateRange
+├── GpMapFileOffset
+├── GpReadBlocks
+└── IoCompleteRequest
+GpFsWrite [phase 2]
+├── GpAllocateBlocks
+├── GpWriteBlocks
+└── GpCommitMetadata
+GpFsCachedRead [phase 3] → CcCopyRead
+```
+
+```dot
+digraph nt_21_lab_fs {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "GpFsDriverEntry" -> "IoRegisterFileSystem" [style=dotted, color="#059669"];
+  "IopMountVolume" -> "GpFsMountVolume" [style=dashed, color="#2563EB", label="dispatch futur"];
+  "GpFsMountVolume" -> "GpReadSuperblock" [style=dotted, color="#059669"];
+  "GpFsMountVolume" -> "GpValidateSuperblock" [style=dotted, color="#059669"];
+  "GpFsMountVolume" -> "IoCreateDevice" [style=dotted, color="#059669"];
+  "GpFsMountVolume" -> "GpInitializeVcb" [style=dotted, color="#059669"];
+  "GpReadSuperblock" -> "GpReadBlocks" [style=dotted, color="#059669"];
+  "GpFsCreate" -> "GpLookupPath" [style=dotted, color="#059669"];
+  "GpFsCreate" -> "GpAcquireFcb" [style=dotted, color="#059669"];
+  "GpFsCreate" -> "GpCreateCcb" [style=dotted, color="#059669"];
+  "GpFsRead" -> "GpMapFileOffset" [style=dotted, color="#059669"];
+  "GpFsRead" -> "GpReadBlocks" [style=dotted, color="#059669"];
+  "GpReadBlocks" -> "IoBuildSynchronousFsdRequest" [style=dotted, color="#059669"];
+  "GpReadBlocks" -> "IoCallDriver" [style=dotted, color="#059669"];
+  "GpReadBlocks" -> "KeWaitForSingleObject" [style=dotted, color="#059669"];
+  "IoBuildSynchronousFsdRequest" -> "IoBuildAsynchronousFsdRequest";
+  "IoCallDriver" -> "IofCallDriver";
+  "GpFsRead" -> "IoCompleteRequest" [style=dotted, color="#059669"];
+  "GpFsWrite" -> "GpAllocateBlocks" [style=dotted, color="#059669"];
+  "GpFsWrite" -> "GpCommitMetadata" [style=dotted, color="#059669"];
+  "IofCallDriver" -> "Volume inférieur" [style=dashed, color="#2563EB"];
+}
+```
+
+
+**Sources WRK :** [raw/rawinit.c](WRK-v1.2/base/ntos/raw/rawinit.c) · [raw/fsctrl.c](WRK-v1.2/base/ntos/raw/fsctrl.c) · [raw/readwrit.c](WRK-v1.2/base/ntos/raw/readwrit.c) · [raw/rawdisp.c](WRK-v1.2/base/ntos/raw/rawdisp.c) · [io/iomgr/internal.c](WRK-v1.2/base/ntos/io/iomgr/internal.c) · [fstub/drivesup.c](WRK-v1.2/base/ntos/fstub/drivesup.c) · [cache/copysup.c](WRK-v1.2/base/ntos/cache/copysup.c) · [cache/cachesub.c](WRK-v1.2/base/ntos/cache/cachesub.c). RAW montre montage/dispatch, mais n'est pas un FS complet de type NTFS.
+
+### 3. Mais si Gaspard voulait ajouter un pilote pour parler à des disques ?
+
+**Objectif :** commencer par GaspardDisk, device bloc en RAM, avant de gérer une pile classe/port/miniport et un contrôleur PCI virtuel.
+
+#### Niveau A — disque RAM
+
+1. Définir ReadBlocks(LBA,count,buffer), WriteBlocks, Flush et GetGeometry. Taille de secteur de test (512 octets par exemple), capacité bornée, contrôles d'overflow et alignement. Tester LBA hors limites et requêtes nulles.
+2. Créer un device FILE_DEVICE_DISK de laboratoire, dispatch CREATE/CLOSE/READ/WRITE/DEVICE_CONTROL/FLUSH_BUFFERS. Choisir contrat de buffers (direct I/O pour read/write, buffered IOCTL pour petits paramètres). Un device bloc nommé n'apparaît pas automatiquement dans Disk Management.
+3. Backend RAM borné : GpDiskRead/Write valident ByteOffset et Length, mappent la MDL avec MmGetSystemAddressForMdlSafe si direct I/O, effectuent la copie, publient status/Information et complètent une seule fois.
+4. Implémenter les IOCTL documentés adaptés (géométrie, longueur). L'intégration standard nécessite les contrats de stockage/PnP/identité, partition manager et mount manager ; les IOCTL seuls ne suffisent pas.
+5. Introduire délai simulé via worker ou timer/DPC selon contexte, file cancel-safe, timeout et arrêt. Tester concurrence, erreur, annulation et retrait.
+6. Brancher GaspardFS sur ce backend via lien explicite de labo ou pile volume correctement implémentée. Commencer par image préformatée, puis écrire et rouvrir.
+
+#### Niveau B — pilote pour contrôleur réel ou émulé
+
+1. Choisir modèle supporté par NT 5.2 et DDK cible : SCSIport ou Storport si disponible. Classe → port → miniport ; ne pas confondre driver de volume et miniport.
+2. Étudier SCSI_REQUEST_BLOCK, CDB, statuts, sense data, identité/capacité/média, READ/WRITE/FLUSH. Les callbacks exacts (HwFindAdapter, HwInitialize, HwStartIo, notification de fin par exemple pour SCSIport) dépendent du port et doivent être validés dans son DDK.
+3. Définir un contrôleur émulé documenté. Le miniport traduit les requêtes du port en commandes contrôleur, prépare DMA, publie la demande, traite la fin par IRQ et notifie le port. Le port/classe complète l'IRP ; le miniport ne contourne pas cette couche pour compléter l'IRP de classe.
+4. Gérer profondeur de file, ownership, reset, timeout, retries bornés, erreurs et retrait. Respecter les API DMA, IRQL et contrats du port. Ne pas manipuler arbitrairement les ports physiques.
+5. Intégrer le modèle PCI du premier projet comme contrôleur de blocs fictif avec READ/WRITE/FLUSH et descripteurs bornés. Valider identification et lecture non destructive, puis écriture sur image jetable. Réutiliser GaspardFS sur un volume de test.
+
+```text
+GpDiskDriverEntry
+├── IoCreateDevice
+└── enregistre les dispatch
+GpDiskRead / GpDiskWrite
+├── GpValidateBlockRange
+├── MmGetSystemAddressForMdlSafe [direct I/O]
+├── GpRamRead / GpRamWrite
+└── IoCompleteRequest
+GpDiskIoctl
+├── GpQueryGeometry
+└── GpQueryLength
+GpDiskFlush → GpBackendFlush [RAM non persistante]
+
+GpMiniportStartIo [callback du port, projet séparé]
+├── GpTranslateStorageRequest
+├── GpPrepareDma
+└── GpSubmitControllerCommand
+GpMiniportInterrupt / traitement différé
+├── GpReadControllerStatus
+├── GpReleaseDma
+└── Notification de fin au port
+    └── Complétion IRP par pile classe/port
+```
+
+```dot
+digraph nt_21_lab_disk {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "GpDiskRead" -> "GpValidateBlockRange" [style=dotted, color="#059669"];
+  "GpDiskRead" -> "MmGetSystemAddressForMdlSafe" [style=dotted, color="#059669"];
+  "GpDiskRead" -> "GpRamRead" [style=dotted, color="#059669"];
+  "GpDiskRead" -> "IoCompleteRequest" [style=dotted, color="#059669"];
+  "GpDiskWrite" -> "GpRamWrite" [style=dotted, color="#059669"];
+  "GpDiskIoctl" -> "GpQueryGeometry" [style=dotted, color="#059669"];
+  "GpDiskIoctl" -> "GpQueryLength" [style=dotted, color="#059669"];
+  "GpFsRead" -> "GpDiskRead" [style=dotted, color="#059669", label="via pile bloc"];
+  "Classe / port" -> "GpMiniportStartIo" [style=dashed, color="#2563EB", label="callback futur"];
+  "GpMiniportStartIo" -> "GpPrepareDma" [style=dotted, color="#059669"];
+  "GpMiniportStartIo" -> "GpSubmitControllerCommand" [style=dotted, color="#059669"];
+  "GpSubmitControllerCommand" -> "Contrôleur PCI virtuel" [style=dotted, color="#059669"];
+  "Contrôleur PCI virtuel" -> "GpMiniportInterrupt" [style=dashed, color="#B45309", label="IRQ"];
+  "GpMiniportInterrupt" -> "Notification au port" [style=dotted, color="#059669"];
+  "Notification au port" -> "Complétion IRP de classe" [style=dashed, color="#B45309"];
+  "Complétion IRP de classe" -> "IofCompleteRequest" [style=dotted, color="#64748B"];
+  "IofCompleteRequest" -> "pIofCompleteRequest" [style=dashed, color="#2563EB"];
+  "pIofCompleteRequest" -> "IopfCompleteRequest" [style=dashed, color="#2563EB"];
+}
+```
+
+
+### 4. Plan de réalisation et critères de réussite
+
+| Jalon | Livrable | Test de réussite |
+|---|---|---|
+| 1 | GaspardTool + driver simple | GET_ID et erreurs de tailles correctement gérées |
+| 2 | File asynchrone | 1000 requêtes, annulation, aucun double complete |
+| 3 | GaspardDisk RAM | lecture/écriture bornées, géométrie, données identiques |
+| 4 | mkfs + GaspardFS RO | lire deux fichiers d'une image, refuser une image invalide |
+| 5 | Device PCI virtuel | BAR mappé, IRQ/DPC, start/stop/remove |
+| 6 | Contrôleur bloc + miniport | lecture d'une image via la pile choisie |
+| 7 | FS écriture + flush | tests coupure simulée, récupération et fsck |
+| 8 | SMP | mêmes résultats à 1/2/4 vCPU, stress et teardown |
+
+Les projets pourront un jour être organisés sous labs/gaspard/{pci,disk,fs,tools,tests} ; aucun de ces drivers ni dossier de code n'a été créé ici. Pour un OS personnel, implémenter d'abord les services qui apparaissent dans ces arborescences : handles, allocation, MMIO, IRQ/DPC, IRP, synchronisation et scheduler, puis le modèle de bus/volume. Les exemples sont des plans, non des drivers compilables ni une garantie de compatibilité. Les tests restent à réaliser.
+
+**Références :** [Microsoft Learn — WDM](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/introduction-to-wdm), [Storage Driver Architecture](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/storage-driver-architecture), [File System Drivers](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/). Ces documents peuvent décrire des générations plus récentes ; utiliser les contrats du DDK de la cible.
+
+---
+
 <a id="14-transversal"></a>
 
-## 17. Scénario transversal : IRQ → I/O → événement → scheduler
+## 20. Scénario transversal : IRQ → I/O → événement → scheduler
 
 Cas pédagogique : lecture non satisfaite immédiatement, pilote matériel qui termine la requête après une interruption. Le driver et le matériel sont extérieurs au WRK. On distingue les deux flux suivants.
 
@@ -2193,9 +2852,9 @@ Les valeurs d'IRQL et contraintes exactes doivent être vérifiées pour chaque 
 
 <a id="15-outils"></a>
 
-## 18. Générer les SVG et approfondir
+## 21. Générer les SVG et approfondir
 
-Les 23 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
+Les 32 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
 
 ```bash
 python3 - <<'PY'
@@ -2254,4 +2913,4 @@ Utiliser ripgrep (`rg`), Universal Ctags, cscope ou un indexeur C pour naviguer.
 
 Pour les détails historiques, privilégier aussi *Microsoft Windows Internals*, 4e édition (Russinovich et Solomon), cité dans le README. Les documents actuels peuvent décrire des versions postérieures au WRK.
 
-**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 23 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.
+**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 32 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.

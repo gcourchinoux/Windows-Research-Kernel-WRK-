@@ -1,6 +1,6 @@
 # Site de documentation — Windows NT Internals
 
-Ce projet utilise **MkDocs Material** (français, thème clair/sombre, recherche, navigation par composant). Le fichier canonique est [WINDOWS_NT_ARCHITECTURE.md](../WINDOWS_NT_ARCHITECTURE.md), à la racine du dépôt. Le script prepare.py le découpe en chapitres, convertit les liens de sources en liens GitHub et génère les 23 graphes SVG avec Graphviz. Aucun code C du noyau n'est copié dans le site publié.
+Ce projet utilise **MkDocs Material** (français, thème clair/sombre, recherche, navigation par composant). Le fichier canonique est [WINDOWS_NT_ARCHITECTURE.md](../WINDOWS_NT_ARCHITECTURE.md), à la racine du dépôt. Le script prepare.py le découpe en chapitres, convertit les liens de sources en liens GitHub et génère les 32 graphes SVG avec Graphviz. Aucun code C du noyau n'est copié dans le site publié.
 
 ## Publication GitHub Pages
 
