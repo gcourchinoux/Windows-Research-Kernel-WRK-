@@ -53,8 +53,9 @@ Utilisateur → ntdll → entrée syscall (Ki, assembleur) → service Nt → ge
 12. [Driver models : legacy NT, WDM, filtres, KMDF et UMDF](#12-driver-models)
 13. [Événements : signalement, wait, timeout et reprise](#13-events)
 14. [HAL — Hardware Abstraction Layer](#16-hal)
-15. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
-16. [Générer les SVG et approfondir](#15-outils)
+15. [Réseau — Winsock, AFD, TCP/IP, NDIS et I/O asynchrones](#17-network)
+16. [Scénario transversal : IRQ → I/O → événement → scheduler](#14-transversal)
+17. [Générer les SVG et approfondir](#15-outils)
 
 <a id="01-object-manager"></a>
 
@@ -1279,9 +1280,344 @@ rg -n 'InServiceRoutine|KiInterruptDispatch' ke/amd64
 
 ---
 
+<a id="17-network"></a>
+
+## Réseau — Winsock, AFD, TCP/IP, NDIS et I/O asynchrones
+
+**Problème technique.** Comment transmettre des données entre processus et machines à travers des supports matériels différents, gérer des milliers de connexions concurrentes, absorber les différences de vitesse entre producteurs et consommateurs, et notifier les applications sans immobiliser un thread par paquet ?
+
+### Théorie et périmètre historique du WRK
+
+Le WRK v1.2 expose le noyau NT 5.2 (Windows Server 2003 SP1 / XP x64). Le [README](README.md) indique explicitement que les piles réseau et pilotes de périphériques ne sont pas fournis en source. On peut néanmoins étudier le socle NTOS qui leur permet de fonctionner : I/O Manager, Object Manager, mémoire, IRP, DMA, interruptions, DPC, APC et ports de complétion.
+
+Le chemin classique d'un socket TCP/IP de cette génération comprend Winsock 2 (ws2_32.dll), un fournisseur Winsock (msafd.dll), AFD (afd.sys, Ancillary Function Driver), l'interface historique TDI vers le transport, tcpip.sys, ndis.sys (NDIS 5.x) et le miniport de carte réseau. Ce n'est pas une pile d'appels C unique ; les différentes couches communiquent par requêtes, callbacks, buffers et événements. Les noms externes sont des repères d'architecture ou d'API documentées, pas des corps de fonctions retrouvés dans le WRK.
+
+| Couche | Rôle | Problème résolu |
+|---|---|---|
+| Winsock 2 / fournisseur SPI | socket, bind, listen, accept, connect, send, recv, WSASend, WSARecv | API portable au niveau application, multiplexage et opérations asynchrones |
+| AFD | Endpoint socket côté noyau, interaction avec transport et I/O | Adaptation de l'API socket aux objets et requêtes NT |
+| TDI | Interface historique client/transport en mode noyau | Découpler AFD et autres clients du transport |
+| TCP / UDP | Transport entre endpoints | TCP : flux fiable ordonné, fenêtres, ACK, retransmissions ; UDP : datagrammes sans garantie de livraison |
+| IP / ARP (IPv4) | Adressage, routage, résolution du prochain saut sur un lien approprié | Acheminer les paquets entre réseaux |
+| NDIS 5.x | Interface protocole / miniport, buffers, indications et callbacks | Découpler protocoles et cartes réseau |
+| Miniport NIC | Piloter la carte, DMA, descripteurs RX/TX, interruptions | Transférer les trames entre mémoire et matériel |
+
+**Attention aux générations.** TDI et NDIS_PACKET / NDIS_BUFFER sont des notions historiques pertinentes pour NT 5.2. NDIS 6, NET_BUFFER_LIST et Windows Filtering Platform (WFP) appartiennent à des générations ultérieures ; ne pas supposer que leurs implémentations se trouvent dans ce WRK. WSK est également une interface postérieure à la génération étudiée. Les modèles de filtres et de pare-feu historiques diffèrent des modèles modernes. SMB/redirecteur de fichiers, HTTP.sys et d'autres clients noyau ne passent pas nécessairement par Winsock/AFD.
+
+### Structures et files d'attente
+
+| Structure | Où l'étudier | Utilité |
+|---|---|---|
+| FILE_OBJECT, HANDLE | WRK : Ob et Io | Référencer une ressource I/O, vérifier les droits et gérer sa durée de vie |
+| IRP, IO_STACK_LOCATION, IO_STATUS_BLOCK | WRK : I/O Manager | Transporter une requête et son résultat entre couches |
+| MDL | WRK : Mm et Io | Décrire des pages mémoire ; verrouillage selon le chemin I/O |
+| KEVENT, KAPC, KDPC, KINTERRUPT | WRK : Ke/Ki | Notifier, différer ou traiter les événements |
+| KQUEUE, KWAIT_BLOCK, KTHREAD | WRK : Ke/Ki | File de complétion, mise en attente et réveil |
+| OVERLAPPED / WSABUF | API Winsock/Win32 externe | Décrire une opération et les buffers utilisateur |
+| Endpoint AFD, état TCP, files RX/TX | Pile réseau externe | Connexions, données reçues, retransmissions et débit |
+| NDIS_PACKET, NDIS_BUFFER | NDIS 5.x externe | Descripteurs de paquets/buffers et ownership |
+| Descripteurs DMA RX/TX | Miniport / matériel externe | Transfert asynchrone entre carte et mémoire |
+
+TCP garantit un flux d'octets, pas les frontières des messages envoyés par l'application. Un recv peut retourner moins d'octets que demandé. Une complétion d'envoi signifie que le contrat local d'envoi est satisfait, pas que l'application distante a lu les données. Un ACK TCP n'est pas une notification de lecture applicative. La disponibilité d'un paquet réseau, la satisfaction d'une requête socket et la complétion d'une I/O sont des événements différents.
+
+### Sources vérifiées dans le WRK
+
+- [io/iomgr/devctrl.c](WRK-v1.2/base/ntos/io/iomgr/devctrl.c) — NtDeviceIoControlFile.
+- [io/iomgr/internal.c](WRK-v1.2/base/ntos/io/iomgr/internal.c) — IopXxxControlFile, IopSynchronousServiceTail, IopCompleteRequest.
+- [io/iomgr/create.c](WRK-v1.2/base/ntos/io/iomgr/create.c), [io/iomgr/read.c](WRK-v1.2/base/ntos/io/iomgr/read.c), [io/iomgr/write.c](WRK-v1.2/base/ntos/io/iomgr/write.c) — opérations natives génériques.
+- [io/iomgr/iosubs.c](WRK-v1.2/base/ntos/io/iomgr/iosubs.c) — IofCallDriver, IofCompleteRequest, IopfCompleteRequest.
+- [io/iomgr/complete.c](WRK-v1.2/base/ntos/io/iomgr/complete.c) — NtCreateIoCompletion, NtRemoveIoCompletion, NtSetIoCompletion, IoSetIoCompletion.
+- [ob/obref.c](WRK-v1.2/base/ntos/ob/obref.c), [ob/obwait.c](WRK-v1.2/base/ntos/ob/obwait.c) — références et attente sur handles.
+- [ke/queueobj.c](WRK-v1.2/base/ntos/ke/queueobj.c), [ke/wait.c](WRK-v1.2/base/ntos/ke/wait.c), [ke/waitsup.c](WRK-v1.2/base/ntos/ke/waitsup.c), [ke/thredsup.c](WRK-v1.2/base/ntos/ke/thredsup.c) — files, attente et ordonnancement.
+- [ke/amd64/intsup.asm](WRK-v1.2/base/ntos/ke/amd64/intsup.asm), [ke/dpcobj.c](WRK-v1.2/base/ntos/ke/dpcobj.c), [ke/dpcsup.c](WRK-v1.2/base/ntos/ke/dpcsup.c) — interruption et DPC.
+- [ke/eventobj.c](WRK-v1.2/base/ntos/ke/eventobj.c), [ke/apcobj.c](WRK-v1.2/base/ntos/ke/apcobj.c), [ke/ki.h](WRK-v1.2/base/ntos/ke/ki.h) — notification et APC.
+
+### Arborescence 1 — du socket à une requête de contrôle NT
+
+Exemple de chemin possible pour une opération socket du fournisseur Microsoft. L'appel natif exact et le code IOCTL dépendent de l'opération et de la version d'AFD, absente du dépôt. Le graphe ne prétend pas résoudre les fonctions internes du fournisseur ou du transport. IopXxxControlFile comporte notamment un chemin Fast I/O et un chemin IRP, qui sont alternatifs.
+
+```text
+WSASend / WSARecv / connect (Winsock, externe)
+└── Fournisseur Winsock / AFD (externe, frontière)
+    └── NtDeviceIoControlFile (exemple de service natif)
+        └── IopXxxControlFile
+            ├── ObReferenceObjectByHandle
+            │   ├── ExMapHandleToPointerEx
+            │   └── SeComputeDeniedAccesses
+            ├── IoGetRelatedDeviceObject
+            ├── SeComputeGrantedAccesses
+            ├── FastIoDeviceControl [callback, si disponible]
+            ├── IopAllocateIrp
+            ├── IoGetNextIrpStackLocation
+            ├── IoAllocateMdl [selon méthode]
+            ├── IopProbeAndLockPages [selon méthode]
+            ├── IopSynchronousServiceTail
+            │   ├── IopQueueThreadIrp
+            │   ├── IoCallDriver
+            │   │   └── IofCallDriver
+            │   │       ├── pIofCallDriver [indirect, instrumentation]
+            │   │       └── IopfCallDriver
+            │   │           └── MajorFunction [dispatch conceptuel]
+            │   ├── IopCompleteRequest [branche de complétion]
+            │   └── KeWaitForSingleObject [si nécessaire]
+            ├── KeSetEvent [branche Fast I/O]
+            └── IoSetIoCompletion [branche Fast I/O]
+```
+
+NtCreateFile → IoCreateFile, NtReadFile et NtWriteFile sont d'autres services I/O natifs visibles dans WRK ; ne pas en déduire qu'un send ou recv utilise systématiquement un IRP_MJ_WRITE ou IRP_MJ_READ. Les opérations AFD peuvent utiliser des IOCTL privés et des chemins internes. Dans IopXxxControlFile, relever la sélection des méthodes de transfert, les tests de droits et les branches de complétion.
+
+### Graphe Graphviz — pile réseau et frontière NTOS
+
+```dot
+digraph nt_17_network_stack {
+  graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  subgraph cluster_external {
+    label="Architecture réseau historique : composants hors WRK"; color="#B45309";
+    node [fillcolor="#FFF7ED", color="#B45309"];
+    "Application" -> "Winsock 2 (ws2_32.dll)" [style=dotted, label="API"];
+    "Winsock 2 (ws2_32.dll)" -> "Fournisseur SPI (msafd.dll)" [style=dotted];
+    "Fournisseur SPI (msafd.dll)" -> "AFD (afd.sys)" [style=dotted, label="requêtes natives / IOCTL possibles"];
+    "AFD (afd.sys)" -> "TDI" [style=dotted];
+    "TDI" -> "TCP/IP (tcpip.sys)" [style=dotted];
+    "TCP/IP (tcpip.sys)" -> "NDIS 5.x (ndis.sys)" [style=dotted];
+    "NDIS 5.x (ndis.sys)" -> "Miniport NIC" [style=dotted, label="callbacks"];
+    "Miniport NIC" -> "Carte réseau" [style=dotted, label="DMA / registres"];
+  }
+  subgraph cluster_wrk {
+    label="Socle NTOS : appels C vérifiés"; color="#45627C";
+    "NtDeviceIoControlFile" -> "IopXxxControlFile";
+    "IopXxxControlFile" -> "ObReferenceObjectByHandle";
+    "IopXxxControlFile" -> "IoGetRelatedDeviceObject";
+    "IopXxxControlFile" -> "FastIoDeviceControl" [style=dashed, color="#2563EB", label="callback"];
+    "IopXxxControlFile" -> "IopAllocateIrp";
+    "IopXxxControlFile" -> "IoAllocateMdl";
+    "IopXxxControlFile" -> "IopProbeAndLockPages";
+    "IopXxxControlFile" -> "IopSynchronousServiceTail";
+    "IopSynchronousServiceTail" -> "IoCallDriver";
+    "IoCallDriver" -> "IofCallDriver";
+    "IofCallDriver" -> "IopfCallDriver";
+    "IopSynchronousServiceTail" -> "KeWaitForSingleObject";
+    "IopXxxControlFile" -> "IoSetIoCompletion";
+  }
+  "Fournisseur SPI (msafd.dll)" -> "NtDeviceIoControlFile" [style=dotted, color="#64748B", label="exemple de frontière syscall"];
+  "IopfCallDriver" -> "AFD (afd.sys)" [style=dashed, color="#2563EB", label="si device cible AFD, dispatch"];
+}
+```
+
+### Arborescence 2 — réception, DMA, interruption et traitement différé
+
+Le matériel peut écrire des trames dans des buffers RX préparés par le miniport. Le pilote gère les descripteurs, leur ownership et le recyclage ; la carte peut signaler une interruption pour plusieurs paquets. L'ISR peut demander un DPC ; des modèles de miniport et stratégies de coalescence différents modifient ce flux. Dans NDIS 5.x, NdisMIndicateReceivePacket est un exemple documenté d'indication vers les protocoles liés, dont ProtocolReceivePacket est un callback possible. Ce n'est pas le seul chemin RX.
+
+```text
+NIC RX / DMA (externe)
+└── IRQ / IDT [transition matérielle]
+    └── KiInterruptDispatch [ASM]
+        └── InServiceRoutine [callback indirect, ISR]
+            └── KeInsertQueueDpc [si le pilote ou NDIS le demande]
+                ├── KiSelectDpcData
+                ├── KiAcquireSpinLock
+                ├── KiRequestSoftwareInterrupt
+                └── KiSendSoftwareInterrupt [autre CPU selon branche]
+
+Traitement différé
+└── KiRetireDpcList
+    └── Routine DPC [callback]
+        └── Miniport / NDIS 5.x [externe]
+            └── NdisMIndicateReceivePacket [exemple d'API externe]
+                └── ProtocolReceivePacket [callback externe possible]
+                    └── TCP/IP / TDI / AFD [relations conceptuelles]
+                        └── Satisfaction éventuelle d'une requête socket
+                            └── IofCompleteRequest [si IRP terminé]
+```
+
+Si aucune réception applicative n'est en attente, les données peuvent être mises en file par la pile réseau ou abandonnées selon le protocole et les ressources. TCP utilise notamment des fenêtres, des acquittements et des retransmissions ; UDP ne fournit pas ces garanties. Les traitements de temporisation (RTO, keepalive, etc.) sont des fonctions du transport externe. Les timers et DPC du noyau sont des primitives possibles, pas une preuve d'une chaîne interne de tcpip.sys.
+
+### Graphe Graphviz — réception et événements matériels
+
+```dot
+digraph nt_17_network_rx {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.32, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "NIC / DMA RX" [fillcolor="#FFF7ED"];
+  "NIC / DMA RX" -> "IRQ / IDT" [style=dotted, color="#64748B"];
+  "IRQ / IDT" -> "KiInterruptDispatch" [style=dotted, label="ASM"];
+  "KiInterruptDispatch" -> "ISR" [style=dashed, color="#2563EB", label="InServiceRoutine"];
+  "ISR" -> "KeInsertQueueDpc" [style=dotted, color="#64748B", label="si nécessaire"];
+  "KeInsertQueueDpc" -> "KiSelectDpcData";
+  "KeInsertQueueDpc" -> "KiRequestSoftwareInterrupt";
+  "KeInsertQueueDpc" -> "KiSendSoftwareInterrupt";
+  "KiRequestSoftwareInterrupt" -> "KiRetireDpcList" [style=dashed, color="#B45309", label="différé"];
+  "KiRetireDpcList" -> "Routine DPC" [style=dashed, color="#2563EB", label="callback"];
+  subgraph cluster_net {
+    label="Miniport et pile réseau : hors WRK"; color="#B45309";
+    node [fillcolor="#FFF7ED", color="#B45309"];
+    "Miniport / NDIS 5.x" -> "NdisMIndicateReceivePacket" [style=dotted, label="exemple RX"];
+    "NdisMIndicateReceivePacket" -> "ProtocolReceivePacket" [style=dashed, color="#2563EB", label="via NDIS, callback possible"];
+    "ProtocolReceivePacket" -> "TCP/IP / TDI / AFD" [style=dotted];
+    "TCP/IP / TDI / AFD" -> "File RX socket" [style=dotted, label="si données disponibles"];
+  }
+  "Routine DPC" -> "Miniport / NDIS 5.x" [style=dotted, color="#64748B"];
+  "File RX socket" -> "IofCompleteRequest" [style=dotted, color="#64748B", label="si requête satisfaite"];
+}
+```
+
+### Arborescence 3 — complétion de socket et I/O Completion Ports (IOCP)
+
+Les sockets overlapped permettent de poster une réception ou un envoi qui se termine plus tard. Selon la configuration, le résultat peut être notifié par un événement, une routine de complétion (APC utilisateur dans les conditions prévues) ou un port IOCP. Un port permet à plusieurs workers d'attendre des complétions et limite le nombre de threads actifs associés à la file ; il ne crée pas automatiquement le pool de workers. Le paquet de complétion IOCP représente le résultat d'une opération I/O, pas un paquet Ethernet ou IP.
+
+Dans internal.c, IopCompleteRequest contient les chemins KeSetEvent (UserEvent / FILE_OBJECT.Event), KeInsertQueueApc et KeInsertQueue (port de complétion). Ce sont des branches dépendantes de la requête ; les notifications ne se produisent pas toutes systématiquement. Dans complete.c, NtCreateIoCompletion crée un objet initialisé par KeInitializeQueue ; NtRemoveIoCompletion référence l'objet et appelle KeRemoveQueue. NtSetIoCompletion permet également de poster une complétion explicitement, via IoSetIoCompletion.
+
+```text
+IofCompleteRequest
+└── pIofCompleteRequest [pointeur]
+    └── IopfCompleteRequest [implémentation normale]
+        ├── CompletionRoutine [callback par couche]
+        ├── KeSetEvent [certains chemins]
+        ├── KeInitializeApc
+        └── KeInsertQueueApc
+            └── KiInsertQueueApc
+                └── IopCompleteRequest [APC différée, selon chemin]
+                    ├── RtlCopyMemory [selon buffers]
+                    ├── IoFreeMdl
+                    ├── KeSetEvent
+                    │   ├── KiWaitTestWithoutSideEffects
+                    │   └── KiWaitTestSynchronizationObject
+                    │       └── KiUnwaitThread
+                    │           └── KiReadyThread
+                    ├── KeInsertQueueApc [notification selon branche]
+                    ├── KeInsertQueue [port IOCP]
+                    │   └── KiInsertQueue
+                    │       └── KiReadyThread [si waiter éligible]
+                    └── IoFreeIrp
+
+NtCreateIoCompletion
+├── ObCreateObject
+├── KeInitializeQueue
+└── ObInsertObject
+
+GetQueuedCompletionStatus [Win32 externe]
+└── NtRemoveIoCompletion [service natif correspondant]
+    ├── ObReferenceObjectByHandle
+    ├── KeRemoveQueue
+    │   ├── KiActivateWaiterQueue
+    │   ├── KiInsertOrSignalTimer [si attente temporisée]
+    │   └── KiSwapThread [si attente nécessaire]
+    ├── IoFreeIrp / IopFreeMiniPacket [selon type de paquet]
+    └── ObDereferenceObject
+
+NtSetIoCompletion
+└── IoSetIoCompletion
+    └── KeInsertQueue
+        └── KiInsertQueue
+            └── KiReadyThread
+```
+
+### Graphe Graphviz — IOCP et réveil des workers
+
+```dot
+digraph nt_17_network_iocp {
+  graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.32, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#EFF6FF", color="#45627C", fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9, color="#334155"];
+  "IRP socket terminé (externe)" [fillcolor="#FFF7ED"];
+  "IRP socket terminé (externe)" -> "IofCompleteRequest" [style=dotted, color="#64748B"];
+  "IofCompleteRequest" -> "pIofCompleteRequest" [style=dashed, color="#2563EB", label="indirect"];
+  "pIofCompleteRequest" -> "IopfCompleteRequest" [style=dashed, color="#2563EB"];
+  "IopfCompleteRequest" -> "CompletionRoutine" [style=dashed, color="#2563EB", label="callback"];
+  "IopfCompleteRequest" -> "KeSetEvent";
+  "IopfCompleteRequest" -> "KeInitializeApc";
+  "IopfCompleteRequest" -> "KeInsertQueueApc";
+  "KeInsertQueueApc" -> "KiInsertQueueApc";
+  "KiInsertQueueApc" -> "IopCompleteRequest" [style=dashed, color="#B45309", label="APC différée"];
+  "IopCompleteRequest" -> "KeSetEvent" [label="selon branche"];
+  "IopCompleteRequest" -> "KeInsertQueue" [label="port associé"];
+  "IopCompleteRequest" -> "KeInsertQueueApc" [label="notification selon branche"];
+  "IopCompleteRequest" -> "IoFreeIrp";
+  "KeSetEvent" -> "KiWaitTestWithoutSideEffects";
+  "KeSetEvent" -> "KiWaitTestSynchronizationObject";
+  "KiWaitTestWithoutSideEffects" -> "KiUnwaitThread";
+  "KiWaitTestSynchronizationObject" -> "KiUnwaitThread";
+  "KiUnwaitThread" -> "KiReadyThread";
+  "NtCreateIoCompletion" -> "ObCreateObject";
+  "NtCreateIoCompletion" -> "KeInitializeQueue";
+  "NtCreateIoCompletion" -> "ObInsertObject";
+  "NtSetIoCompletion" -> "IoSetIoCompletion";
+  "IoSetIoCompletion" -> "KeInsertQueue";
+  "KeInsertQueue" -> "KiInsertQueue";
+  "KiInsertQueue" -> "KiReadyThread" [label="si waiter éligible"];
+  "KiReadyThread" -> "KiInsertDeferredReadyList";
+  "GetQueuedCompletionStatus (externe)" -> "NtRemoveIoCompletion" [style=dotted, color="#64748B"];
+  "NtRemoveIoCompletion" -> "ObReferenceObjectByHandle";
+  "NtRemoveIoCompletion" -> "KeRemoveQueue";
+  "KeRemoveQueue" -> "KiActivateWaiterQueue";
+  "KeRemoveQueue" -> "KiSwapThread" [label="si attente"];
+  "KiInsertDeferredReadyList" -> "Worker Ready puis Running" [style=dashed, color="#B45309", label="scheduler, si sélectionné"];
+  "Worker Ready puis Running" -> "Résultat I/O utilisateur" [style=dotted, color="#64748B"];
+}
+```
+
+### Scénario de bout en bout : serveur TCP asynchrone
+
+1. Un serveur crée un socket, l'associe à un port IOCP et poste WSARecv avec OVERLAPPED et des buffers valides. Une opération qui retourne WSA_IO_PENDING est engagée mais non terminée ; une complétion immédiate est aussi possible.
+2. Un worker appelle GetQueuedCompletionStatus. Côté NT, NtRemoveIoCompletion → KeRemoveQueue peut mettre le worker en attente si aucun paquet de complétion ne peut lui être remis.
+3. Une trame arrive sur la NIC. Le miniport traite la réception, éventuellement après IRQ et DPC, puis indique les données à NDIS. Le transport vérifie et réassemble les données selon le protocole. AFD satisfait éventuellement la réception postée.
+4. Si une requête IRP se termine, IofCompleteRequest déclenche le mécanisme de complétion. Selon le chemin, IopCompleteRequest peut insérer un paquet dans la KQUEUE du port.
+5. KiInsertQueue peut satisfaire une attente et rendre un worker Ready. Le scheduler choisit quand il devient Running. Le worker reçoit les informations de complétion (statut, octets transférés, contexte de l'opération), traite les données puis peut poster une nouvelle réception.
+6. Si la connexion se ferme ou si une opération est annulée, le statut de complétion doit être traité. Il faut maintenir les buffers et le contexte d'opération valides jusqu'à la complétion finale, même si la fermeture a été demandée.
+
+Ce scénario représente un chemin possible, sans affirmer que chaque paquet reçu déclenche une IRQ, un IRP ou un réveil. IOCP peut traiter plusieurs opérations par worker et découple la production de complétions de leur consommation.
+
+### Readiness, completion et backpressure
+
+| Événement | Signification | Précaution |
+|---|---|---|
+| select / WSAEventSelect / FD_READ | Disponibilité signalée pour une opération | L'état peut changer avant la lecture ; vérifier le résultat |
+| WSA_IO_PENDING | Opération overlapped engagée | Attendre la complétion et conserver les buffers |
+| KEVENT | Objet dispatcher signalé | Notification binaire, pas compteur de paquets |
+| APC de complétion utilisateur | Callback dans le contexte approprié | Respecter les conditions de délivrance / attente alertable |
+| IOCP | Résultat d'une opération ou paquet posté explicitement | Consommer et vérifier le statut de chaque complétion |
+| IRQ NIC | Événement matériel | Ne correspond pas forcément à un seul paquet |
+| ACK TCP | Acquittement transport | Ne prouve pas la lecture par l'application distante |
+
+Le backpressure évite que les files croissent sans limite : capacité des buffers, débit de lecture, fenêtre de réception TCP, limites de connexions et nombre d'opérations en cours doivent être maîtrisés. Pour UDP, une surcharge peut entraîner des pertes. Le timeout d'un wait IOCP n'annule pas par lui-même une I/O réseau. Les erreurs, annulations, EOF TCP et completions partielles font partie du fonctionnement normal à gérer.
+
+### Invariants et exercices de lecture
+
+- Respecter les droits associés au handle et les vérifications de PreviousMode ; ne pas traiter un IOCTL comme un appel de confiance.
+- Respecter les contrats d'ownership des IRP, buffers, MDL et descripteurs réseau. Une complétion ne doit être effectuée qu'une fois ; une completion routine peut interrompre temporairement la remontée.
+- Éviter les attentes bloquantes dans une ISR ou un DPC ordinaire. Ne pas confondre priorité de thread, IRQL et priorité de traitement réseau.
+- Ne pas confondre événements de readiness, complétion, ACK transport et réception de trame.
+- Dans IopXxxControlFile, comparer FastIoDeviceControl et allocation d'IRP. Identifier les branches buffered/direct/neither et les vérifications d'accès.
+- Dans IopCompleteRequest, localiser les appels KeSetEvent, KeInsertQueueApc et KeInsertQueue ; déterminer à partir de quelles conditions chaque notification est choisie.
+- Dans complete.c et queueobj.c, suivre NtCreateIoCompletion, NtRemoveIoCompletion, KeRemoveQueue et KiInsertQueue ; repérer les listes, le compteur de concurrence, le timeout et KiReadyThread.
+- Comparer le chemin d'une réception bloquante et d'un serveur IOCP ; dessiner séparément le thread demandeur, le DPC et le worker. Le débogage dynamique n'a pas été effectué pour ce guide.
+
+```bash
+cd WRK-v1.2/base/ntos
+rg -n 'NtDeviceIoControlFile|IopXxxControlFile|FastIoDeviceControl' io
+rg -n 'IopCompleteRequest|IoSetIoCompletion|NtRemoveIoCompletion' io
+rg -n 'KeInsertQueue|KeRemoveQueue|KiInsertQueue|KiReadyThread' ke
+rg -n 'KiInterruptDispatch|KeInsertQueueDpc|KiRetireDpcList' ke
+```
+
+### Références externes (compléments, pas preuves du code WRK)
+
+- [Architecture réseau NT — Network Programming for Microsoft Windows](https://flylib.com/books/en/1.403.1.19/1/) : architecture Winsock, AFD, TDI.
+- [Microsoft Learn — NdisMIndicateReceivePacket (historique)](https://learn.microsoft.com/en-us/previous-versions/windows/hardware/network/ff553533%28v%3Dvs.85%29).
+- [Microsoft Learn — WSARecv](https://learn.microsoft.com/fr-fr/windows/win32/api/winsock2/nf-winsock2-wsarecv).
+- [Microsoft Learn — I/O Completion Ports](https://learn.microsoft.com/en-us/windows/desktop/fileio/i-o-completion-ports).
+- [Microsoft Learn — Winsock Network Protocol Support in Windows](https://learn.microsoft.com/en-us/windows/win32/winsock/network-protocol-support-in-windows).
+
+**Conclusion.** La pile réseau est extérieure au WRK, mais le mécanisme générique qui transforme une demande en I/O asynchrone, puis en notification et en reprise de thread, est visible dans NTOS. C'est cette frontière qui permet d'étudier le réseau sans attribuer au dépôt des fonctions d'AFD, de TCP/IP ou de NDIS qu'il ne contient pas.
+
+---
+
 <a id="14-transversal"></a>
 
-## 15. Scénario transversal : IRQ → I/O → événement → scheduler
+## 16. Scénario transversal : IRQ → I/O → événement → scheduler
 
 Cas pédagogique : lecture non satisfaite immédiatement, pilote matériel qui termine la requête après une interruption. Le driver et le matériel sont extérieurs au WRK. On distingue les deux flux suivants.
 
@@ -1389,9 +1725,9 @@ Les valeurs d'IRQL et contraintes exactes doivent être vérifiées pour chaque 
 
 <a id="15-outils"></a>
 
-## 16. Générer les SVG et approfondir
+## 17. Générer les SVG et approfondir
 
-Les 16 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
+Les 19 graphes sont inclus au format Graphviz DOT dans ce fichier Markdown unique. GitHub affiche généralement le code DOT et non le rendu graphique. Pour produire tous les fichiers .dot et .svg localement, installer Graphviz (commande `dot`) et Python 3, puis exécuter depuis la racine du dépôt :
 
 ```bash
 python3 - <<'PY'
@@ -1450,4 +1786,4 @@ Utiliser ripgrep (`rg`), Universal Ctags, cscope ou un indexeur C pour naviguer.
 
 Pour les détails historiques, privilégier aussi *Microsoft Windows Internals*, 4e édition (Russinovich et Solomon), cité dans le README. Les documents actuels peuvent décrire des versions postérieures au WRK.
 
-**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 16 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.
+**Limites :** documentation de parcours représentatifs ; pas de résolution exhaustive des pointeurs de fonction, de vérification des 19 SVG avec le binaire dot, ni d'expérimentation sur un noyau compilé. Les arêtes indirectes et conceptuelles sont des pistes à confirmer dans le build ou dans le pilote concerné.

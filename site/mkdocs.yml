@@ -62,6 +62,7 @@ nav:
       - Mutex: chapters/10-mutex.md
       - Interruptions: chapters/11-interruptions.md
       - Driver Models: chapters/12-driver-models.md
+      - Réseau - Winsock, TCP/IP et NDIS: chapters/17-network.md
   - Événements:
       - Event Management: chapters/13-events.md
       - "Scénario : IRQ, I/O et réveil": chapters/14-transversal.md
