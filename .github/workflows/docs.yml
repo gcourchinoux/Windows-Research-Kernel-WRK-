@@ -54,6 +54,22 @@ jobs:
         run: |
           mkdir -p site/build/en
           cp -a site/build-en/. site/build/en/
+      - name: Validate bilingual Pages artifact
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          root = Path("site/build")
+          for prefix in ("", "en/"):
+              for page in ("index.html", "chapters/19-smp/index.html", "chapters/20-memory-map/index.html", "chapters/21-mais-si-gaspard/index.html"):
+                  path = root / (prefix + page)
+                  assert path.is_file(), f"Missing page: {path}"
+                  html = path.read_text(encoding="utf-8")
+                  assert "courchinoux.org" in html, f"Missing footer: {path}"
+                  assert "<html" in html, f"Invalid HTML: {path}"
+              assert (root / prefix / "search/search_index.json").is_file(), f"Missing search index: {prefix}"
+          print("French and English Pages artifacts validated.")
+          PY
+          touch site/build/.nojekyll
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site/build
