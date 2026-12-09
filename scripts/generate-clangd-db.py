@@ -30,7 +30,7 @@ def parse_arguments() -> argparse.Namespace:
         "--platform",
         choices=("windows", "linux"),
         default="windows",
-        help="Host platform used to choose clang-cl or clang (default: windows).",
+        help="Host platform (clang-cl is used for both Windows and Linux).",
     )
     return parser.parse_args()
 
@@ -44,36 +44,22 @@ def main() -> int:
         print(f"WRK source directory not found: {wrk}", file=sys.stderr)
         return 1
 
-    if args.platform == "windows":
-        compiler = shutil.which("clang-cl.exe") or shutil.which("clang-cl")
-        if compiler is None:
-            print(
-                "clang-cl was not found in PATH. Install LLVM and add clang-cl.exe "
-                "to the Windows PATH.",
-                file=sys.stderr,
-            )
-            return 1
-        compiler_args = [
-            f"/clang:--target={'x86_64' if args.arch == 'amd64' else 'i686'}-pc-windows-msvc",
-            "/clang:-fms-compatibility",
-            "/clang:-fms-extensions",
-            "/clang:-fdeclspec",
-        ]
-        include_prefix = "/I"
-        define_prefix = "/D"
-    else:
-        compiler = shutil.which("clang")
-        if compiler is None:
-            print("clang was not found in PATH. Install it with: sudo dnf install clang", file=sys.stderr)
-            return 1
-        compiler_args = [
-            f"--target={'x86_64' if args.arch == 'amd64' else 'i686'}-pc-windows-msvc",
-            "-fms-compatibility",
-            "-fms-extensions",
-            "-fdeclspec",
-        ]
-        include_prefix = "-I"
-        define_prefix = "-D"
+    compiler = shutil.which("clang-cl.exe") or shutil.which("clang-cl")
+    if compiler is None:
+        print(
+            "clang-cl was not found in PATH. On Oracle Linux, install it with "
+            "'sudo dnf install clang'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    target_arch = "x86_64" if args.arch == "amd64" else "i686"
+    compiler_args = [
+        f"/clang:--target={target_arch}-pc-windows-msvc",
+        "/clang:-fms-compatibility",
+        "/clang:-fms-extensions",
+        "/clang:-fdeclspec",
+    ]
 
     if args.arch == "amd64":
         architecture_defines = ["_M_AMD64=1", "_AMD64_=1", "AMD64"]
@@ -128,10 +114,10 @@ def main() -> int:
             arguments = [
                 compiler,
                 *compiler_args,
-                *(f"{define_prefix}{definition}" for definition in architecture_defines + common_defines),
+                *(f"/D{definition}" for definition in architecture_defines + common_defines),
             ]
             for include_dir in sorted(include_dirs, key=str):
-                arguments.extend((include_prefix, str(include_dir)))
+                arguments.extend(("/I", str(include_dir)))
             arguments.extend(("-c", str(source)))
 
             entries.append({

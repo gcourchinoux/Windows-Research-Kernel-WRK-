@@ -10,15 +10,28 @@ if [[ "$ARCH" != "x86" && "$ARCH" != "amd64" ]]; then
     exit 2
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "python3 is required. Install it with: sudo dnf install python3" >&2
-    exit 1
+# Install missing prerequisites interactively with dnf. dnf will ask for
+# confirmation before installing unless the caller has configured otherwise.
+PACKAGES=()
+command -v python3 >/dev/null 2>&1 || PACKAGES+=(python3)
+command -v clang-cl >/dev/null 2>&1 || PACKAGES+=(clang)
+
+if ((${#PACKAGES[@]})); then
+    if ! command -v sudo >/dev/null 2>&1; then
+        echo "Missing prerequisites: ${PACKAGES[*]}. Install them with sudo dnf." >&2
+        exit 1
+    fi
+    sudo dnf install "${PACKAGES[@]}"
 fi
 
-if ! command -v clang >/dev/null 2>&1; then
-    echo "clang is required. Install it with: sudo dnf install clang" >&2
+command -v python3 >/dev/null 2>&1 || {
+    echo "python3 is still unavailable after package installation." >&2
     exit 1
-fi
+}
+command -v clang-cl >/dev/null 2>&1 || {
+    echo "clang-cl is still unavailable. Ensure the LLVM clang package is installed and in PATH." >&2
+    exit 1
+}
 
 exec python3 "$SCRIPT_DIR/generate-clangd-db.py" \
     --root "$ROOT" \
