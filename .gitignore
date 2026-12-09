@@ -14,7 +14,7 @@
 *.la
 *.lo
 
-# Shared objects (inc. Windows DLLs)
+# Shared objects (MSVC runtime/DLL and Linux builds)
 *.dll
 *.so
 *.so.*
@@ -31,3 +31,6 @@
 # Debug files
 *.dSYM/
 *.su
+
+# Generated clangd compilation database
+compile_commands.json
