@@ -1,6 +1,6 @@
 # Site de documentation — Windows NT Internals
 
-Ce projet utilise **MkDocs Material** (français et anglais, thème clair/sombre, recherche, navigation par composant). Le fichier canonique est [WINDOWS_NT_ARCHITECTURE.md](../WINDOWS_NT_ARCHITECTURE.md), à la racine du dépôt. Le script prepare.py le découpe en chapitres, convertit les liens de sources en liens GitHub et génère les 32 graphes SVG avec Graphviz. Aucun code C du noyau n'est copié dans le site publié.
+Ce projet utilise **MkDocs Material** (français et anglais, thème clair/sombre, recherche, navigation par composant). Le fichier canonique est [WINDOWS_NT_ARCHITECTURE.md](../WINDOWS_NT_ARCHITECTURE.md), à la racine du dépôt. Le script prepare.py le découpe en chapitres, convertit les liens de sources en liens GitHub et génère les 33 graphes SVG avec Graphviz. Aucun code C du noyau n'est copié dans le site publié.
 
 ## Version anglaise
 
@@ -47,7 +47,7 @@ python prepare.py
 python -m mkdocs build --strict
 ```
 
-Les pages Markdown et les SVG intermédiaires se trouvent dans generated/docs/ ; le site HTML final dans build/. Ces dossiers sont ignorés par Git. Après une modification du guide canonique, relancer prepare.py ; MkDocs surveille ensuite les pages générées. Si le nombre de chapitres ou graphes change, ajuster EXPECTED, le compteur de graphes et la navigation dans mkdocs.yml.
+Les pages Markdown et les SVG intermédiaires se trouvent dans generated/docs/ ; le site HTML final dans build/. Ces dossiers sont ignorés par Git. Après une modification du guide canonique, relancer prepare.py ; MkDocs surveille ensuite les pages générées. Si le nombre de chapitres ou graphes change, ajuster EXPECTED, le compteur de graphes et la navigation dans mkdocs.yml et mkdocs.en.yml.
 
 ## Installation de Graphviz
 

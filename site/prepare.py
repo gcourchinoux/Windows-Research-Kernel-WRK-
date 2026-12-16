@@ -12,7 +12,7 @@ REPO = "https://github.com/gcourchinoux/Windows-Research-Kernel-WRK-/blob/master
 ANCHOR = re.compile(r'^<a id="([a-z0-9-]+)"></a>\s*\n\s*## ([^\n]+)\n', re.M)
 DOT = re.compile(r'^\x60\x60\x60dot\s*\n(.*?)\n\x60\x60\x60\s*$', re.M | re.S)
 EXPECTED = (
-    "01-object-manager", "02-boot", "03-memory", "04-scheduler",
+    "01-object-manager", "02-boot", "22-bootloader-handoff", "03-memory", "04-scheduler",
     "05-syscall", "06-security", "07-driver-management", "08-io",
     "09-cache", "10-mutex", "11-interruptions", "12-driver-models",
     "13-events", "16-hal", "17-network", "18-storage", "19-smp", "20-memory-map", "21-mais-si-gaspard", "14-transversal", "15-outils",
@@ -86,8 +86,8 @@ def main() -> None:
         body = DOT.sub(render, body)
         (chapters / f"{slug}.md").write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
 
-    if count != 32:
-        raise SystemExit(f"32 graphes attendus, {count} générés.")
+    if count != 33:
+        raise SystemExit(f"33 graphes attendus, {count} générés.")
     print(f"{len(headings)} chapitres et {count} graphes SVG générés.")
 
 

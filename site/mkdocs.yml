@@ -59,6 +59,7 @@ nav:
   - Fondations:
       - Object Manager: chapters/01-object-manager.md
       - Boot Process: chapters/02-boot.md
+      - Bootloader - informations transmises: chapters/22-bootloader-handoff.md
       - HAL - Hardware Abstraction Layer: chapters/16-hal.md
       - Memory Manager: chapters/03-memory.md
       - Scheduler: chapters/04-scheduler.md
