@@ -147,6 +147,499 @@ digraph nt_01_object_manager {
 
 **Sources :** [ke/amd64/start.asm](WRK-v1.2/base/ntos/ke/amd64/start.asm) · [ke/amd64/initkr.c](WRK-v1.2/base/ntos/ke/amd64/initkr.c) · [init/initos.c](WRK-v1.2/base/ntos/init/initos.c) · [ex/exinit.c](WRK-v1.2/base/ntos/ex/exinit.c) · [io/iomgr/ioinit.c](WRK-v1.2/base/ntos/io/iomgr/ioinit.c) · [ke/kiinit.c](WRK-v1.2/base/ntos/ke/kiinit.c).
 
+### Avant le noyau : inventaire de ce que NTLDR recherche et prépare
+
+Le chargeur historique NT 5.2 doit résoudre deux problèmes avant de transférer le contrôle : trouver **les fichiers nécessaires au démarrage** sans disposer des pilotes NT initialisés, et transformer les renseignements du firmware en **structures immédiatement lisibles par le noyau**. Il ne faut donc pas confondre la recherche d'un fichier, l'interrogation du matériel, le chargement d'une image PE et l'initialisation d'un pilote.
+
+**Attention au périmètre :** NTLDR et NTDETECT.COM ne sont pas fournis en source par le WRK. L'inventaire ci-dessous combine la documentation historique de Windows XP/Server 2003 et les champs/consommateurs observables dans WRK v1.2. L'ordre est celui d'un inventaire de dépendances, pas une trace exacte des appels internes de NTLDR. Le démarrage de Windows récent (BOOTMGR, BCD, WINLOAD, UEFI) est hors périmètre.
+
+#### Fichiers et configuration sur disque
+
+La partition *système* contient les fichiers d'amorçage ; la partition *de démarrage* au sens de la terminologie NT contient le répertoire Windows sélectionné. Elles peuvent être différentes. Les chemins ci-dessous sont relatifs à la partition concernée : `%SystemRoot%` désigne le répertoire Windows sélectionné, pas nécessairement `C:\Windows`.
+
+| Ce que NTLDR recherche ou exploite | Emplacement / exemple | Résultat pour le noyau |
+|---|---|---|
+| Configuration de démarrage | `\boot.ini` sur la partition système | Entrée choisie (chemin ARC du volume et du répertoire NT), options telles que `/DEBUG`, `/SAFEBOOT`, `/PAE` ; chemin et options dans le bloc. |
+| Programme de détection matérielle | `\ntdetect.com` | Informations de base du BIOS sur le matériel ; elles participent à la configuration ARC. |
+| Accès au disque non assuré par le BIOS, si nécessaire | `\ntbootdd.sys`, cas de certains contrôleurs SCSI | Permet au chargeur d'accéder au volume de Windows ; ce fichier auxiliaire n'est pas à assimiler à tous les pilotes boot-start. |
+| Image du noyau | `%SystemRoot%\System32\ntoskrnl.exe`, ou variante compatible / fichier désigné par `/KERNEL=` | Image PE en mémoire, adresse de base, taille et point d'entrée ; première entrée de `LoadOrderListHead` attendue par l'Executive. |
+| HAL appropriée | `%SystemRoot%\System32\hal.dll`, ou `/HAL=` | Image de HAL compatible avec le noyau et la plateforme, enregistrée dans la liste des modules chargés. |
+| Modules dont dépendent les images noyau | Par exemple `bootvid.dll` et `kdcom.dll` pour les versions concernées de NT 5.x ; les imports des images déterminent les besoins | Autres entrées de chargement, selon l'image et le build. |
+| Ruche SYSTEM | `%SystemRoot%\System32\Config\SYSTEM` | Image mémoire dans `RegistryBase` / `RegistryLength` ; fournit la configuration de démarrage, notamment la sélection des pilotes. |
+| Pilotes boot-start et pilote du système de fichiers du volume de démarrage | `%SystemRoot%\System32\drivers\*.sys` ou chemin fourni par la configuration du service | Images PE chargées, `BootDriverListHead` reliée à `LoadOrderListHead`. Exemples selon la machine : pilotes de contrôleur de stockage, disque/volume, système de fichiers. |
+| Tables linguistiques NLS | Fichiers `.nls` correspondant à la configuration ; par exemple des tables de pages de code `c_1252.nls`, `c_437.nls` | Adresses des tables ANSI, OEM et de casse Unicode dans `NlsData`. Les noms exacts dépendent de la configuration ; le WRK confirme les tables reçues et non le choix de fichiers par NTLDR. |
+| Police OEM | Une police de la configuration système, par exemple `vgaoem.fon` | `OemFontFile` ; données distinctes des modules PE. |
+| Données conditionnelles | Démarrage réseau PXE, installation texte, console série, données de firmware ou de compatibilité | Structures supplémentaires via `Extension` ou `SetupLoaderBlock` ; non requises universellement. |
+
+L'exécutable `ntldr` lui-même a déjà été lancé par le code d'amorçage : ce n'est pas une image que NTLDR cherche pour transmettre au noyau. Il n'est pas non plus nécessaire de charger à ce stade toutes les ruches du registre, tous les services Windows ou les programmes utilisateur. `smss.exe` (Session Manager) appartient à l'initialisation ultérieure du noyau et de l'Executive ; voir [initos.c](WRK-v1.2/base/ntos/init/initos.c#L1600-L1606).
+
+Repères historiques : [Microsoft Learn — configuration Boot.ini (KB 323427)](https://learn.microsoft.com/en-us/troubleshoot/windows-server/setup-upgrade-and-drivers/manually-edit-boot-file), [options du chargeur (KB 833721)](https://learn.microsoft.com/en-us/troubleshoot/windows-server/performance/switch-options-for-boot-files) et [Windows Internals, 4e édition — chapitre 5, Boot Process](https://flylib.com/books/en/4.491.1.46/1/) ; voir aussi le [chapitre 2 sur les dépendances PE du noyau et de la HAL](https://flylib.com/books/en/4.491.1.28/1/). Pour les exemples de fichiers linguistiques, voir les [valeurs de registre NLS CodePage](https://winreg-kb.readthedocs.io/en/latest/sources/system-keys/Codepage.html).
+
+#### Quels renseignements cherche-t-il dans le firmware et la machine ?
+
+| Famille d'informations | Renseignements utiles | Représentation WRK transmise |
+|---|---|---|
+| Mémoire physique | Plages présentes, disponibles, occupées, réservées au firmware ou défectueuses ; réservations des images, piles et tables chargées | `MemoryDescriptorListHead`, chaque entrée donne un PFN de départ, un nombre de pages et un type d'occupation. |
+| Matériel de base | Informations BIOS recueillies par NTDETECT : bus, contrôleurs, disques, périphériques d'entrée/sortie, affichage ; autres renseignements disponibles selon la plateforme | Arbre `ConfigurationRoot`, `CONFIGURATION_COMPONENT_DATA` et `CONFIGURATION_COMPONENT`. |
+| Périphériques et volumes d'amorçage | Identification du disque et de la partition, noms ARC, signature et somme de contrôle du disque | `ArcBootDeviceName`, `ArcHalDeviceName`, `NtBootPathName`, `NtHalPathName`, `ARC_DISK_INFORMATION` / `ARC_DISK_SIGNATURE`. |
+| Firmware et profil matériel | Données d'identification SMBIOS, profil de station d'accueil, localisations firmware ; éventuelles tables ACPI de remplacement | `Extension->SMBiosEPSHeader`, `Profile`, `FirmwareDescriptorListHead`, `AcpiTable` / `AcpiTableSize`. |
+| Terminal / démarrage réseau | Paramètres de console sans écran, résultats PXE (DHCP ACK, réponse BINL) selon le mode de démarrage | `HEADLESS_LOADER_BLOCK`, `NETWORK_LOADER_BLOCK`. |
+| Environnement CPU | Adresses virtuelles accessibles des images et données, espace de pile initial, environnement processeur compatible avec l'image cible | Contexte processeur préparé, `KernelStack` et champs de démarrage du `LOADER_PARAMETER_BLOCK` ; certains sont complétés par Ke. |
+
+La carte mémoire NT n'est **pas une simple copie brute d'une carte BIOS E820** : elle décrit aussi les allocations effectuées pour amorcer le noyau. Le bloc ne présente pas de champ contenant directement les valeurs de CR3, GDTR ou IDTR ; ce contexte matériel est préparé séparément et le noyau initialise ensuite ses propres structures. Les mécanismes de découverte précis (interruptions BIOS, algorithme de parcours des tables ACPI, etc.) ne peuvent pas être établis à partir du seul WRK.
+
+#### Comment la ruche SYSTEM désigne les pilotes à charger
+
+Le registre sur disque est lu avant la création des objets du registre du noyau. Le chargeur doit déterminer le Control Set applicable (`Select\Default` ou `LastKnownGood` selon le démarrage), puis exploiter les services de ce Control Set, représenté ici par `ControlSetNNN`.
+
+| Donnée du registre | Pourquoi elle compte |
+|---|---|
+| `Select\Default`, `Select\LastKnownGood`, `Select\Current` | Identification du Control Set choisi ; ne pas supposer que `CurrentControlSet` est déjà un objet/lien opérationnel. |
+| `ControlSetNNN\Services\<service>\Start` = `0` (BootLoad / SERVICE_BOOT_START) | Candidat au préchargement. `Start=1` correspond au démarrage système, traité ensuite par le noyau, et ne suffit pas à classer un pilote boot-start. |
+| `ImagePath` | Détermine le fichier du pilote ; le code WRK construit à défaut `System32\Drivers\<service>.sys`. |
+| `Group`, `Tag` | Informations de classement des pilotes. |
+| `Control\ServiceGroupOrder\List` et `Control\GroupOrderList` | Ordre des groupes et priorité des tags au sein d'un groupe. |
+| `ErrorControl` | Politique d'importance/traitement d'erreur de chargement ; le système de fichiers de démarrage peut être ajouté explicitement avec importance critique. |
+
+Cette logique peut être étudiée dans les helpers présents dans [config/cmboot.c](WRK-v1.2/base/ntos/config/cmboot.c) : `CmpFindControlSet`, `CmpFindDrivers`, `CmpAddDriverToList`, `CmpSortDriverList` et `CmpResolveDriverDependencies`. Voir notamment [sélection des services et du système de fichiers](WRK-v1.2/base/ntos/config/cmboot.c#L625-L665), [résolution d'ImagePath](WRK-v1.2/base/ntos/config/cmboot.c#L865-L922) et [sélection du Control Set](WRK-v1.2/base/ntos/config/cmboot.c#L1524-L1554). Le code de [CmGetSystemDriverList](WRK-v1.2/base/ntos/config/cmsysini.c#L1830-L1887) précise qu'il réutilise la logique du chargeur, mais l'appel observable ici porte sur `SystemLoad`. Il ne s'agit pas d'une trace de la fonction d'entrée de NTLDR.
+
+Exemple de dépendance circulaire : si le noyau devait lire le système de fichiers de son volume pour y retrouver le pilote nécessaire à la lecture de ce même volume, il ne pourrait pas démarrer. Les images requises doivent donc être disponibles en mémoire au préalable.
+
+### Déclarations C annotées du contrat NTLDR → noyau (WRK v1.2)
+
+Les déclarations suivantes sont des transcriptions pédagogiques des types Microsoft du WRK v1.2 : noms, types et ordre des membres ont été contrôlés dans les headers, commentaires français rédigés pour ce guide le 17 décembre 2026 ; variantes non pertinentes et certains alias auxiliaires signalés/omis. Elles sont présentées séparément, sans corps de fonctions ni reproduction de headers entiers. Référence et attribution : Microsoft Corporation, [Windows Research Kernel Source Code License](https://github.com/gcourchinoux/Windows-Research-Kernel-WRK-/blob/master/LICENSE.txt), version du 5 décembre 2008. Ce sont des déclarations d'étude, pas un header de compilation autonome ; les types dépendants, conventions d'alignement et macros du build original restent nécessaires.
+
+#### LOADER_PARAMETER_BLOCK : structure racine
+
+Le pointeur reçu par le noyau désigne ce bloc. Ce n'est pas une copie plate : les pointeurs conduisent à d'autres blocs mémoire et les trois premières listes sont des listes à maillons intrusifs.
+
+Source : [public/internal/base/inc/arc.h](WRK-v1.2/public/internal/base/inc/arc.h#L344-L373).
+
+```c
+typedef struct _LOADER_PARAMETER_BLOCK {
+    LIST_ENTRY LoadOrderListHead;         // Modules noyau déjà chargés
+    LIST_ENTRY MemoryDescriptorListHead;  // Plages de pages physiques
+    LIST_ENTRY BootDriverListHead;        // Sélection des pilotes de boot
+    ULONG_PTR KernelStack;               // Adresse de pile de démarrage
+    ULONG_PTR Prcb;                      // Adresse du bloc processeur
+    ULONG_PTR Process;                   // Contexte du processus initial
+    ULONG_PTR Thread;                    // Contexte du thread initial
+    ULONG RegistryLength;                // Longueur de l'image du registre
+    PVOID RegistryBase;                  // Adresse de l'image SYSTEM
+    PCONFIGURATION_COMPONENT_DATA ConfigurationRoot; // Arbre ARC
+    PCHAR ArcBootDeviceName;             // Périphérique de Windows
+    PCHAR ArcHalDeviceName;              // Périphérique chargeur/HAL
+    PCHAR NtBootPathName;                // Chemin du répertoire Windows
+    PCHAR NtHalPathName;                 // Chemin associé au chargeur/HAL
+    PCHAR LoadOptions;                   // Options de démarrage
+    PNLS_DATA_BLOCK NlsData;              // Tables linguistiques
+    PARC_DISK_INFORMATION ArcDiskInformation; // Identification des disques
+    PVOID OemFontFile;                   // Image de police OEM
+    struct _SETUP_LOADER_BLOCK *SetupLoaderBlock; // Données d'installation
+    PLOADER_PARAMETER_EXTENSION Extension; // Données additionnelles
+    union {
+        I386_LOADER_BLOCK I386;           // Partie spécifique plateforme
+    } u;
+} LOADER_PARAMETER_BLOCK, *PLOADER_PARAMETER_BLOCK;
+```
+
+Sur amd64, [KiSystemStartup](WRK-v1.2/base/ntos/ke/amd64/start.asm#L95-L119) reçoit le pointeur dans `RCX` et le place dans `KeLoaderBlock`. Attention : `Process`, `Thread` et `Prcb` peuvent être renseignés par le noyau lui-même, et ne désignent pas des processus utilisateur déjà créés par NTLDR.
+
+#### LIST_ENTRY et UNICODE_STRING : briques communes
+
+Source : [public/sdk/inc/ntdef.h — LIST_ENTRY](WRK-v1.2/public/sdk/inc/ntdef.h#L1084-L1087) et [UNICODE_STRING](WRK-v1.2/public/sdk/inc/ntdef.h#L1043-L1052). Variante C, alias auxiliaires et branche MIDL non représentés.
+
+```c
+typedef struct _LIST_ENTRY {
+    struct _LIST_ENTRY *Flink; // Maillon suivant
+    struct _LIST_ENTRY *Blink; // Maillon précédent
+} LIST_ENTRY, *PLIST_ENTRY;
+```
+
+```c
+typedef struct _UNICODE_STRING {
+    USHORT Length;        // Nombre d'octets significatifs
+    USHORT MaximumLength; // Capacité du tampon en octets
+    PWSTR Buffer;         // Adresse du texte UTF-16
+} UNICODE_STRING, *PUNICODE_STRING;
+```
+
+À la différence d'un tableau de pointeurs, la liste contient des maillons inclus dans les objets. `CONTAINING_RECORD` reconstitue l'adresse de l'objet contenant le maillon. Une chaîne `UNICODE_STRING` est comptée en octets et n'est pas forcément terminée par un zéro.
+
+#### MEMORY_ALLOCATION_DESCRIPTOR : chaque plage physique
+
+Source : [arc.h](WRK-v1.2/public/internal/base/inc/arc.h#L216-L221).
+
+```c
+typedef struct _MEMORY_ALLOCATION_DESCRIPTOR {
+    LIST_ENTRY ListEntry;       // Maillon de MemoryDescriptorListHead
+    TYPE_OF_MEMORY MemoryType;  // Utilisation de cette plage
+    ULONG BasePage;             // Premier PFN, pas une adresse en octets
+    ULONG PageCount;            // Nombre de pages contiguës
+} MEMORY_ALLOCATION_DESCRIPTOR, *PMEMORY_ALLOCATION_DESCRIPTOR;
+```
+
+Au sein du même header, `MEMORY_DESCRIPTOR` de l'interface ARC est un descripteur simple, sans maillon de liste. Le type `MEMORY_TYPE` sert également de base aux premières valeurs de `TYPE_OF_MEMORY`. Voir [déclarations ARC](WRK-v1.2/public/internal/base/inc/arc.h#L129-L146).
+
+```c
+typedef enum _MEMORY_TYPE {
+    MemoryExceptionBlock,     // Zone d'exceptions
+    MemorySystemBlock,        // Zone système
+    MemoryFree,               // Disponible
+    MemoryBad,                // Défectueuse
+    MemoryLoadedProgram,      // Programme chargé
+    MemoryFirmwareTemporary,  // Occupation firmware temporaire
+    MemoryFirmwarePermanent,  // Occupation firmware permanente
+    MemoryFreeContiguous,
+    MemorySpecialMemory,
+    MemoryMaximum             // Borne
+} MEMORY_TYPE;
+```
+
+```c
+typedef struct _MEMORY_DESCRIPTOR {
+    MEMORY_TYPE MemoryType; // Catégorie ARC
+    ULONG BasePage;         // PFN de départ
+    ULONG PageCount;        // Longueur en pages
+} MEMORY_DESCRIPTOR, * FIRMWARE_PTR PMEMORY_DESCRIPTOR;
+```
+
+#### TYPE_OF_MEMORY : nature des plages
+
+L'énumération de [arc.h](WRK-v1.2/public/internal/base/inc/arc.h#L184-L214) est essentielle : le Memory Manager ne doit pas rendre libres des pages contenant par exemple le noyau ou des données permanentes du firmware.
+
+```c
+typedef enum _TYPE_OF_MEMORY {
+    LoaderExceptionBlock = MemoryExceptionBlock,       // 0
+    LoaderSystemBlock = MemorySystemBlock,
+    LoaderFree = MemoryFree,                           // Pages disponibles
+    LoaderBad = MemoryBad,                             // Pages défectueuses
+    LoaderLoadedProgram = MemoryLoadedProgram,
+    LoaderFirmwareTemporary = MemoryFirmwareTemporary,
+    LoaderFirmwarePermanent = MemoryFirmwarePermanent,
+    LoaderOsloaderHeap,        // Tas du chargeur
+    LoaderOsloaderStack,       // Pile du chargeur
+    LoaderSystemCode,          // Image du noyau
+    LoaderHalCode,             // Image de la HAL
+    LoaderBootDriver,          // Images des pilotes amorcés
+    LoaderConsoleInDriver,
+    LoaderConsoleOutDriver,
+    LoaderStartupDpcStack,
+    LoaderStartupKernelStack,
+    LoaderStartupPanicStack,
+    LoaderStartupPcrPage,
+    LoaderStartupPdrPage,
+    LoaderRegistryData,        // Image du registre
+    LoaderMemoryData,
+    LoaderNlsData,             // Tables NLS
+    LoaderSpecialMemory,
+    LoaderBBTMemory,
+    LoaderReserve,
+    LoaderXIPRom,              // Exécution depuis ROM (XIP)
+    LoaderHALCachedMemory,
+    LoaderLargePageFiller,
+    LoaderMaximum              // Borne de l'énumération
+} TYPE_OF_MEMORY;
+```
+
+Exemple : avec des pages de `0x1000` octets, `BasePage=0x100` et `PageCount=0x20` décrivent les adresses physiques de `0x100000` à `0x120000` exclu (128 Kio). `MiInitMachineDependent` parcourt ces descripteurs pour établir les limites et premières allocations de mémoire physique : [mm/amd64/initamd.c](WRK-v1.2/base/ntos/mm/amd64/initamd.c#L1290-L1350).
+
+#### KLDR_DATA_TABLE_ENTRY : une image binaire déjà chargée
+
+Source : [public/sdk/inc/ntldr.h](WRK-v1.2/public/sdk/inc/ntldr.h#L99-L119). Le préfixe K distingue ce type de `LDR_DATA_TABLE_ENTRY` utilisé dans d'autres contextes.
+
+```c
+typedef struct _KLDR_DATA_TABLE_ENTRY {
+    LIST_ENTRY InLoadOrderLinks;   // Maillon de la liste des images
+    PVOID ExceptionTable;          // Métadonnées de gestion des exceptions
+    ULONG ExceptionTableSize;      // Taille de la table
+    PVOID GpValue;                 // Valeur GP, dépendante de l'architecture
+    PNON_PAGED_DEBUG_INFO NonPagedDebugInfo; // Informations de débogage
+    PVOID DllBase;                 // Adresse de base virtuelle de l'image
+    PVOID EntryPoint;              // Adresse de son point d'entrée
+    ULONG SizeOfImage;             // Taille en mémoire
+    UNICODE_STRING FullDllName;    // Nom/chemin complet
+    UNICODE_STRING BaseDllName;    // Nom simple
+    ULONG Flags;                   // État et attributs de chargement
+    USHORT LoadCount;              // Compteur de chargement
+    USHORT __Unused5;              // Champ réservé
+    PVOID SectionPointer;         // Métadonnée de section
+    ULONG CheckSum;                // Somme de contrôle de l'image
+    PVOID LoadedImports;          // Références aux imports chargés
+    PVOID PatchInformation;       // Métadonnée de correctifs
+} KLDR_DATA_TABLE_ENTRY, *PKLDR_DATA_TABLE_ENTRY;
+```
+
+Le WRK passe de la liste du chargeur à sa liste résidente `PsLoadedModuleList` dans [MiInitializeLoadedModuleList](WRK-v1.2/base/ntos/mm/sysload.c#L7970-L8145). Cela n'implique pas que tous les champs sont déjà renseignés par NTLDR : le noyau initialise ou remplace ses propres métadonnées.
+
+#### BOOT_DRIVER_LIST_ENTRY : sélectionner les pilotes qui seront initialisés
+
+Source : [base/ntos/inc/cm.h](WRK-v1.2/base/ntos/inc/cm.h#L96-L101).
+
+```c
+typedef struct _BOOT_DRIVER_LIST_ENTRY {
+    LIST_ENTRY Link;          // Maillon de BootDriverListHead
+    UNICODE_STRING FilePath;  // Chemin du fichier .sys
+    UNICODE_STRING RegistryPath; // Clé du service dans le registre
+    PKLDR_DATA_TABLE_ENTRY LdrEntry; // Image noyau correspondante
+} BOOT_DRIVER_LIST_ENTRY, *PBOOT_DRIVER_LIST_ENTRY;
+```
+
+Le pointeur `LdrEntry` est la liaison entre l'image PE chargée et sa sélection comme pilote à initialiser. L'I/O Manager appelle `IopInitializeBootDrivers` dans [ioinit.c](WRK-v1.2/base/ntos/io/iomgr/ioinit.c#L681-L703). C'est le noyau qui construit les objets et initialise les pilotes ; le chargeur a préparé leurs images et leur liste.
+
+#### CONFIGURATION_COMPONENT et CONFIGURATION_COMPONENT_DATA
+
+Sources : [arc.h — composant](WRK-v1.2/public/internal/base/inc/arc.h#L103-L114) et [arbre matériel](WRK-v1.2/public/internal/base/inc/arc.h#L152-L158).
+
+```c
+typedef struct _CONFIGURATION_COMPONENT {
+    CONFIGURATION_CLASS Class;    // Famille : système, processeur, bus...
+    CONFIGURATION_TYPE Type;      // Nature précise du composant
+    DEVICE_FLAGS Flags;           // Indicateurs du périphérique
+    USHORT Version;              // Version du format
+    USHORT Revision;             // Révision
+    ULONG Key;                   // Identifiant numérique du composant
+    ULONG AffinityMask;          // Masque d'affinité
+    ULONG ConfigurationDataLength; // Taille des données associées
+    ULONG IdentifierLength;       // Taille de l'identifiant
+    CHAR * FIRMWARE_PTR Identifier; // Identifiant texte
+} CONFIGURATION_COMPONENT, * FIRMWARE_PTR PCONFIGURATION_COMPONENT;
+```
+
+```c
+typedef struct _CONFIGURATION_COMPONENT_DATA {
+    struct _CONFIGURATION_COMPONENT_DATA *Parent;  // Composant parent
+    struct _CONFIGURATION_COMPONENT_DATA *Child;   // Premier enfant
+    struct _CONFIGURATION_COMPONENT_DATA *Sibling; // Frère suivant
+    CONFIGURATION_COMPONENT ComponentEntry;       // Description du nœud
+    PVOID ConfigurationData;                      // Données propres au type
+} CONFIGURATION_COMPONENT_DATA, *PCONFIGURATION_COMPONENT_DATA;
+```
+
+`CONFIGURATION_CLASS` distingue par exemple `AdapterClass`, `ControllerClass` et `PeripheralClass`. `CONFIGURATION_TYPE` précise `MultiFunctionAdapter`, `DiskController`, `DiskPeripheral`, `RealModeIrqRoutingTable`, `RealModePCIEnumeration`, etc. Voir les [deux énumérations complètes](WRK-v1.2/public/internal/base/inc/arc.h#L43-L99). `CmpInitializeHardwareConfiguration` convertit cet arbre en configuration du registre : [config/cmconfig.c](WRK-v1.2/base/ntos/config/cmconfig.c#L79-L205).
+
+#### ARC_DISK_INFORMATION et ARC_DISK_SIGNATURE
+
+Sources : [arc.h](WRK-v1.2/public/internal/base/inc/arc.h#L234-L248).
+
+```c
+typedef struct _ARC_DISK_INFORMATION {
+    LIST_ENTRY DiskSignatures; // Tête de liste des disques
+} ARC_DISK_INFORMATION, *PARC_DISK_INFORMATION;
+```
+
+```c
+typedef struct _ARC_DISK_SIGNATURE {
+    LIST_ENTRY ListEntry;         // Maillon de DiskSignatures
+    ULONG Signature;              // Signature de disque
+    PCHAR ArcName;                // Nom ARC connu du chargeur
+    ULONG CheckSum;               // Somme de contrôle utilisée pour comparer le disque
+    BOOLEAN ValidPartitionTable;  // Table de partitions valide
+    BOOLEAN xInt13;               // Indicateur INT 13 étendu
+    BOOLEAN IsGpt;                // Partitionnement GPT
+    UCHAR Reserved;               // Réservé
+    UCHAR GptSignature[16];        // Identifiant GPT sur 16 octets
+} ARC_DISK_SIGNATURE, *PARC_DISK_SIGNATURE;
+```
+
+Le rapprochement de ces noms avec les périphériques exposés par les pilotes de disque est observable dans [IopCreateArcNamesDisk](WRK-v1.2/base/ntos/io/iomgr/ioinit.c#L1344-L1374). Les lettres DOS comme C: ne sont pas des identifiants firmware.
+
+#### NLS_DATA_BLOCK : tables de conversion de caractères
+
+Source : [arc.h](WRK-v1.2/public/internal/base/inc/arc.h#L228-L232).
+
+```c
+typedef struct _NLS_DATA_BLOCK {
+    PVOID AnsiCodePageData;     // Table de la page de code ANSI
+    PVOID OemCodePageData;      // Table de la page de code OEM
+    PVOID UnicodeCaseTableData; // Table de correspondance de casse Unicode
+} NLS_DATA_BLOCK, *PNLS_DATA_BLOCK;
+```
+
+[ExpInitializeExecutive](WRK-v1.2/base/ntos/init/initos.c#L414-L431) met en place les traductions dès l'initialisation puis [copie les données vers le pool noyau](WRK-v1.2/base/ntos/init/initos.c#L718-L761), afin de pouvoir abandonner les allocations du chargeur.
+
+#### I386_LOADER_BLOCK : informations propres à l'architecture
+
+Source : [arc.h](WRK-v1.2/public/internal/base/inc/arc.h#L250-L264). Malgré son nom, cette variante du header concerne à la fois x86 et amd64.
+
+```c
+typedef struct _I386_LOADER_BLOCK {
+#if defined(_X86_) || defined(_AMD64_)
+    PVOID CommonDataArea; // Zone de données commune
+    ULONG MachineType;   // Indication de type de machine
+    ULONG VirtualBias;   // Biais d'adressage virtuel initial
+#else
+    ULONG PlaceHolder;   // Variante non utilisée ici
+#endif
+} I386_LOADER_BLOCK, *PI386_LOADER_BLOCK;
+```
+
+#### PROFILE_PARAMETER_BLOCK : profil matériel
+
+Source : [public/internal/base/inc/profiles.h](WRK-v1.2/public/internal/base/inc/profiles.h#L60-L69).
+
+```c
+typedef struct _PROFILE_PARAMETER_BLOCK {
+    USHORT Status;       // État du profil
+    USHORT Reserved;     // Réservé
+    USHORT DockingState; // État d'amarrage
+    USHORT Capabilities; // Capacités du profil matériel
+    ULONG DockID;       // Identifiant de la station
+    ULONG SerialNumber; // Numéro de série du profil d'amarrage
+} PROFILE_PARAMETER_BLOCK;
+```
+
+#### LOADER_PARAMETER_EXTENSION : données complémentaires
+
+Source : [arc.h](WRK-v1.2/public/internal/base/inc/arc.h#L266-L324).
+
+```c
+typedef struct _LOADER_PARAMETER_EXTENSION {
+    ULONG Size;              // Taille de cette extension
+    PROFILE_PARAMETER_BLOCK Profile; // Profil matériel inclus
+    ULONG MajorVersion;      // Version majeure du chargeur/bloc
+    ULONG MinorVersion;      // Version mineure
+    PVOID InfFileImage;      // Données de compatibilité machine
+    ULONG InfFileSize;
+    PVOID TriageDumpBlock;    // Bloc de triage éventuel
+    ULONG LoaderPagesSpanned; // Étendue VA non récupérable par Mm
+    struct _HEADLESS_LOADER_BLOCK *HeadlessLoaderBlock;
+    struct _SMBIOS_TABLE_HEADER *SMBiosEPSHeader; // Point d'entrée SMBIOS
+    PVOID DrvDBImage;         // Base de compatibilité pilotes
+    ULONG DrvDBSize;
+    struct _NETWORK_LOADER_BLOCK *NetworkLoaderBlock; // PXE
+#if defined(_X86_)
+    PUCHAR HalpIRQLToTPR;     // Correspondance IRQL -> TPR (HAL)
+    PUCHAR HalpVectorToIRQL;  // Correspondance vecteur -> IRQL
+#endif
+    LIST_ENTRY FirmwareDescriptorListHead; // Localisations firmware
+    PVOID AcpiTable;          // Tables ACPI de remplacement, si présentes
+    ULONG AcpiTableSize;      // Taille en octets
+} LOADER_PARAMETER_EXTENSION, *PLOADER_PARAMETER_EXTENSION;
+```
+
+La taille de cette extension est importante pour la compatibilité des versions. Par exemple, [CmInitSystem1](WRK-v1.2/base/ntos/config/cmsysini.c#L664-L673) contrôle que le champ réseau existe dans le bloc et que son pointeur n'est pas nul avant son utilisation.
+
+#### NETWORK_LOADER_BLOCK : démarrage réseau PXE
+
+Source : [arc.h](WRK-v1.2/public/internal/base/inc/arc.h#L330-L342).
+
+```c
+typedef struct _NETWORK_LOADER_BLOCK {
+    PUCHAR DHCPServerACK;          // Image binaire du paquet DHCP ACK
+    ULONG DHCPServerACKLength;    // Longueur en octets
+    PUCHAR BootServerReplyPacket;  // Image de la réponse BINL
+    ULONG BootServerReplyPacketLength; // Longueur en octets
+} NETWORK_LOADER_BLOCK, *PNETWORK_LOADER_BLOCK;
+```
+
+#### HEADLESS_LOADER_BLOCK : console sans écran
+
+Source : [public/internal/base/inc/hdlsblk.h](WRK-v1.2/public/internal/base/inc/hdlsblk.h#L27-L67).
+
+```c
+typedef struct _HEADLESS_LOADER_BLOCK {
+    BOOLEAN UsedBiosSettings; // Paramètres dérivés du BIOS
+    UCHAR DataBits;           // Bits de données
+    UCHAR StopBits;           // Bits d'arrêt
+    BOOLEAN Parity;           // Indication de parité
+    ULONG BaudRate;           // Débit série
+    ULONG PortNumber;         // Numéro de port
+    PUCHAR PortAddress;       // Adresse du port
+    USHORT PciDeviceId;       // Identifiant périphérique PCI
+    USHORT PciVendorId;       // Identifiant constructeur
+    UCHAR PciBusNumber;       // Bus
+    UCHAR PciSlotNumber;      // Emplacement PCI
+    UCHAR PciFunctionNumber;  // Fonction
+    ULONG PciFlags;           // Indicateurs PCI
+    GUID SystemGUID;          // Identifiant de la machine
+    BOOLEAN IsMMIODevice;     // UART en MMIO plutôt qu'en espace I/O
+    UCHAR TerminalType;       // Type de terminal (VT100, ANSI...)
+} HEADLESS_LOADER_BLOCK, *PHEADLESS_LOADER_BLOCK;
+```
+
+#### SMBIOS_EPS_HEADER : point d'entrée des tables SMBIOS
+
+L'extension désigne `struct _SMBIOS_TABLE_HEADER`, dont l'alias est `SMBIOS_EPS_HEADER`. La définition originale est compactée à un octet dans [base/ntos/inc/smbios.h](WRK-v1.2/base/ntos/inc/smbios.h#L60-L77). L'en-tête donne les métadonnées et la localisation des structures SMBIOS, et n'est pas lui-même l'inventaire complet.
+
+```c
+#pragma pack(push, 1)
+typedef struct _SMBIOS_TABLE_HEADER {
+    UCHAR Signature[4];           // Signature "_SM_"
+    UCHAR Checksum;
+    UCHAR Length;                 // Longueur du point d'entrée
+    UCHAR MajorVersion;
+    UCHAR MinorVersion;
+    USHORT MaximumStructureSize;
+    UCHAR EntryPointRevision;
+    UCHAR Reserved[5];
+    UCHAR Signature2[5];          // Signature "_DMI_"
+    UCHAR IntermediateChecksum;
+    USHORT StructureTableLength;  // Taille de la table
+    ULONG StructureTableAddress;  // Adresse physique de la table
+    USHORT NumberStructures;      // Nombre de structures
+    UCHAR Revision;
+} SMBIOS_EPS_HEADER, *PSMBIOS_EPS_HEADER;
+#pragma pack(pop)
+```
+
+#### SETUP_LOADER_BLOCK : cas particulier de l'installation
+
+Ce bloc est beaucoup plus volumineux et conditionnel. Il provient notamment du chargeur d'installation (SETUPLDR), pas nécessairement d'un boot NTLDR ordinaire. Extrait **partiel**, sans prétention de reproduire les offsets ni la taille de la structure complète :
+
+```c
+/* Champs sélectionnés, dans leur ordre d'origine. Ne pas compiler
+ * cette représentation : des membres intermédiaires sont omis. */
+struct _SETUP_LOADER_BLOCK {
+    PCHAR ArcSetupDeviceName; // Support source de l'installation
+    DETECTED_DEVICE VideoDevice;
+    PDETECTED_DEVICE KeyboardDevices;
+    DETECTED_DEVICE ComputerDevice;
+    PDETECTED_DEVICE ScsiDevices;
+    /* ... */
+    PCHAR IniFile;         // Image de txtsetup.sif
+    ULONG IniFileLength;
+    PCHAR WinntSifFile;    // Configuration d'installation
+    ULONG WinntSifFileLength;
+    /* ... */
+    ULONG Flags;           // Mode texte / démarrage distant, etc.
+    /* ... */
+};
+```
+
+La déclaration complète est consultable dans [public/internal/base/inc/setupblk.h](WRK-v1.2/public/internal/base/inc/setupblk.h#L401-L640). `ExpInitializeExecutive` analyse ses flags dans [initos.c](WRK-v1.2/base/ntos/init/initos.c#L312-L336).
+
+### Synthèse du handoff, de NTLDR jusqu'au noyau
+
+```text
+Boot.ini + BIOS / NTDETECT
+  ├─ chemins ARC + options               -> LoadOptions, Arc* / Nt*Path
+  ├─ carte physique + réservations       -> MemoryDescriptorListHead
+  └─ configuration matérielle           -> ConfigurationRoot, Extension
+
+Ruche SYSTEM
+  ├─ image mémoire                       -> RegistryBase / RegistryLength
+  └─ services de démarrage               -> BootDriverListHead
+                                             │ LdrEntry
+Images PE noyau + HAL + pilotes           -> LoadOrderListHead
+
+Tables NLS + éventuelles données spéciales -> NlsData, Extension, SetupLoaderBlock
+
+                     LOADER_PARAMETER_BLOCK
+                                │ pointeur
+                                v
+               KiSystemStartup (entrée du noyau)
+                                │
+                    ExpInitializeExecutive
+                   /            |           \
+                 Mm/Ke      Configuration    I/O
+            PFN, modules       Manager     pilotes et volumes
+                                │
+                Phase 1 : MmFreeLoaderBlock
+```
+
+La phase 0 utilise les données du bloc pour construire les premières structures internes. La phase 1 les consomme encore, puis libère les allocations temporaires appropriées : [Phase1InitializationDiscard](WRK-v1.2/base/ntos/init/initos.c#L1604-L1624) et [MmFreeLoaderBlock](WRK-v1.2/base/ntos/mm/mminit.c#L2886-L2944). Les informations transférées ou préservées par le noyau ont une durée de vie indépendante du bloc initial. Pour approfondir les relations entre ces structures et leur utilisation effective, consulter le [chapitre complémentaire Bootloader — informations transmises](https://gcourchinoux.github.io/Windows-Research-Kernel-WRK-/chapters/22-bootloader-handoff/).
+
 ### Arborescence haut niveau → bas niveau (sélection)
 
 ```text
